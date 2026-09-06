@@ -1,0 +1,62 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 22,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "macos-debug",
+      "displayName": "macOS Debug",
+      "binaryDir": "${sourceDir}/build/macos-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "SIMUCAT_BUILD_TESTS": "ON",
+        "SIMUCAT_ENABLE_ASAN": "OFF"
+      }
+    },
+    {
+      "name": "macos-asan",
+      "displayName": "macOS Debug + ASan/UBSan",
+      "binaryDir": "${sourceDir}/build/macos-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "SIMUCAT_BUILD_TESTS": "ON",
+        "SIMUCAT_ENABLE_ASAN": "ON"
+      }
+    },
+    {
+      "name": "wsl-debug",
+      "displayName": "WSL2 / Linux Debug",
+      "binaryDir": "${sourceDir}/build/wsl-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "SIMUCAT_BUILD_TESTS": "ON",
+        "SIMUCAT_ENABLE_ASAN": "OFF"
+      }
+    },
+    {
+      "name": "linux-release",
+      "displayName": "Linux Release",
+      "binaryDir": "${sourceDir}/build/linux-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SIMUCAT_BUILD_TESTS": "ON",
+        "SIMUCAT_ENABLE_ASAN": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "macos-debug", "configurePreset": "macos-debug" },
+    { "name": "macos-asan", "configurePreset": "macos-asan" },
+    { "name": "wsl-debug", "configurePreset": "wsl-debug" },
+    { "name": "linux-release", "configurePreset": "linux-release" }
+  ],
+  "testPresets": [
+    { "name": "macos-debug", "configurePreset": "macos-debug", "output": { "outputOnFailure": true } },
+    { "name": "macos-asan", "configurePreset": "macos-asan", "output": { "outputOnFailure": true } },
+    { "name": "wsl-debug", "configurePreset": "wsl-debug", "output": { "outputOnFailure": true } },
+    { "name": "linux-release", "configurePreset": "linux-release", "output": { "outputOnFailure": true } }
+  ]
+}
