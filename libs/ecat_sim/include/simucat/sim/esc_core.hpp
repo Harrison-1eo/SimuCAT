@@ -1,0 +1,226 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <span>
+#include <vector>
+
+#include "simucat/proto/ecat_frame.hpp"
+
+namespace simucat::sim {
+
+// Standard ETG.1000.6 EtherCAT State Machine (ESM) states
+enum class AlState : uint8_t {
+    Init   = 0x01,
+    PreOp  = 0x02,
+    Boot   = 0x03,
+    SafeOp = 0x04,
+    Op     = 0x08,
+};
+
+inline constexpr uint8_t kAlStateMask = 0x0FU;
+inline constexpr uint8_t kAlErrorFlag = 0x10U;
+
+// Standard ETG.1000.6 AL Status Codes
+namespace al_status {
+inline constexpr uint16_t kNoError                = 0x0000U;
+inline constexpr uint16_t kUnspecifiedError       = 0x0001U;
+inline constexpr uint16_t kInvalidStateChange     = 0x0011U;
+inline constexpr uint16_t kUnknownRequestedState  = 0x0012U;
+inline constexpr uint16_t kBootstrapNotSupported  = 0x0013U;
+inline constexpr uint16_t kInvalidMailboxConfig   = 0x0016U;
+inline constexpr uint16_t kInvalidSmInConfig      = 0x0017U;
+inline constexpr uint16_t kInvalidSmOutConfig     = 0x0018U;
+inline constexpr uint16_t kSyncError              = 0x001AU;
+inline constexpr uint16_t kSmWatchdog             = 0x001BU;
+inline constexpr uint16_t kInvalidSmTypes         = 0x001CU;
+inline constexpr uint16_t kInvalidOutputConfig    = 0x001DU;
+inline constexpr uint16_t kInvalidInputConfig     = 0x001EU;
+inline constexpr uint16_t kInvalidWdogConfig      = 0x001FU;
+inline constexpr uint16_t kPllError               = 0x0032U;
+inline constexpr uint16_t kDcInvalidSyncCycleTime = 0x0035U;
+}  // namespace al_status
+
+struct FmmuEntry {
+    uint32_t logical_start_addr = 0;
+    uint16_t length = 0;
+    uint8_t logical_start_bit = 0;
+    uint8_t logical_stop_bit = 0;
+    uint16_t physical_start_addr = 0;
+    uint8_t physical_start_bit = 0;
+    uint8_t type = 0;      // bit 0 = Read, bit 1 = Write
+    uint8_t activate = 0;  // bit 0 = Active
+};
+
+struct SyncManagerConfig {
+    uint16_t start_addr = 0;
+    uint16_t length = 0;
+    uint8_t control = 0;
+    uint8_t status = 0;
+    uint8_t activate = 0;
+    uint8_t pdi_control = 0;
+
+    [[nodiscard]] bool enabled() const noexcept { return (activate & 0x01U) != 0U && length > 0; }
+    [[nodiscard]] bool is_mailbox() const noexcept { return (control & 0x03U) == 0x02U; }
+    [[nodiscard]] bool is_ecat_write() const noexcept { return (control & 0x0CU) == 0x04U; }
+    [[nodiscard]] bool watchdog_enabled() const noexcept { return (control & 0x40U) != 0U; }
+};
+
+struct DcState {
+    std::array<uint32_t, 4> rx_time_port{};
+    uint64_t rx_time_epu = 0;
+    uint64_t local_time_ns = 0;
+    int64_t system_time_offset_ns = 0;
+    int64_t pll_drift_correction_ns = 0;
+    uint32_t system_time_delay_ns = 0;
+    int32_t last_system_time_diff_ns = 0;
+
+    uint8_t activation_reg = 0;  // 0x0981: bit 0 SyncOut, bit 1 SYNC0, bit 2 SYNC1
+    uint64_t sync0_start_time_ns = 0;
+    uint32_t sync0_cycle_time_ns = 0;
+    uint32_t sync1_cycle_time_ns = 0;
+    uint64_t next_sync0_time_ns = 0;
+    uint64_t sync0_count = 0;
+    bool sync0_armed = false;
+
+    [[nodiscard]] uint64_t system_time_ns() const noexcept {
+        // ET1100 64-bit SystemTime uses unsigned modulo-2^64 arithmetic (no signed-overflow UB)
+        return local_time_ns +
+               static_cast<uint64_t>(system_time_offset_ns) +
+               static_cast<uint64_t>(pll_drift_correction_ns);
+    }
+
+    [[nodiscard]] bool sync0_active() const noexcept {
+        return (activation_reg & 0x03U) == 0x03U && sync0_cycle_time_ns > 0;
+    }
+};
+
+// Software ET1100 EtherCAT Slave Controller (64KB Register + DPRAM, FMMU, SM, SII, AL, Watchdog, DC).
+class EscCore {
+public:
+    static constexpr std::size_t kMemorySize = 65536U;
+    static constexpr std::size_t kMaxFmmu = 8U;
+    static constexpr std::size_t kMaxSm = 8U;
+
+    using MailboxRxCallback = std::function<void(std::span<const uint8_t>)>;
+    using AlTransitionValidator = std::function<uint16_t(AlState old_state, AlState new_state)>;
+    using AlStateChangeCallback = std::function<void(AlState old_state, AlState new_state)>;
+    using Sync0Callback = std::function<void(double dt_sec, uint64_t system_time_ns)>;
+    using ProcessDataRxCallback = std::function<void(std::span<const uint8_t>)>;
+
+    EscCore();
+
+    // Loads SII EEPROM binary image and initializes alias & default SM layout if desired.
+    void load_sii_image(std::vector<uint8_t> image);
+    [[nodiscard]] const std::vector<uint8_t>& sii_image() const noexcept { return sii_image_; }
+
+    // Configures port physical link state (updates DL Status 0x0110).
+    void set_port_link(uint8_t port, bool link_up) noexcept;
+    [[nodiscard]] bool port_link(uint8_t port) const noexcept;
+
+    // Configures whether DC SYNC0 is required for SAFEOP -> OP (true for Lexium 18ME CSP mode).
+    void set_require_dc_sync0_for_op(bool required) noexcept { require_dc_sync0_for_op_ = required; }
+    [[nodiscard]] bool require_dc_sync0_for_op() const noexcept { return require_dc_sync0_for_op_; }
+
+    // Optional simulated local clock drift in ppm (e.g. +20 ppm to test FRMW drift compensation).
+    void set_clock_drift_ppm(double ppm) noexcept { clock_drift_ppm_ = ppm; }
+
+    // Callbacks connecting EscCore to MailboxRouter and IDeviceBehavior
+    void set_mailbox_rx_callback(MailboxRxCallback cb) { on_mailbox_rx_ = std::move(cb); }
+    void set_al_validator(AlTransitionValidator cb) { al_validator_ = std::move(cb); }
+    void set_al_state_change_callback(AlStateChangeCallback cb) { on_al_state_change_ = std::move(cb); }
+    void set_sync0_callback(Sync0Callback cb) { on_sync0_ = std::move(cb); }
+    void set_process_data_rx_callback(ProcessDataRxCallback cb) { on_pd_rx_ = std::move(cb); }
+
+    // Queues an outgoing mailbox frame into SM1 (sets SM1 Status Mailbox Full bit 0x08).
+    bool push_mailbox_tx(std::span<const uint8_t> frame);
+
+    // Direct access to process data buffers (SM2 = Outputs RxPDO, SM3 = Inputs TxPDO).
+    [[nodiscard]] std::span<const uint8_t> sm2_rx_pdo() const noexcept;
+    [[nodiscard]] std::span<uint8_t> sm3_tx_pdo() noexcept;
+
+    // Station addressing & AL state queries
+    [[nodiscard]] uint16_t station_address() const noexcept;
+    [[nodiscard]] uint16_t station_alias() const noexcept;
+    [[nodiscard]] bool alias_enabled() const noexcept;
+    [[nodiscard]] AlState al_state() const noexcept { return al_state_; }
+    [[nodiscard]] bool al_error() const noexcept { return al_error_; }
+    [[nodiscard]] uint16_t al_status_code() const noexcept { return al_status_code_; }
+    [[nodiscard]] const DcState& dc_state() const noexcept { return dc_; }
+    [[nodiscard]] bool pd_watchdog_expired() const noexcept { return pd_wdog_expired_; }
+
+    // Reads FMMU / SM config structs from live register space
+    [[nodiscard]] FmmuEntry read_fmmu(std::size_t idx) const noexcept;
+    [[nodiscard]] SyncManagerConfig read_sm(std::size_t idx) const noexcept;
+
+    // Raw register/RAM access (for tests and inspection)
+    [[nodiscard]] uint8_t read_u8(uint16_t addr) const noexcept { return mem_[addr]; }
+    [[nodiscard]] uint16_t read_u16(uint16_t addr) const noexcept;
+    [[nodiscard]] uint32_t read_u32(uint16_t addr) const noexcept;
+    [[nodiscard]] uint64_t read_u64(uint16_t addr) const noexcept;
+
+    // Latches DC port receive timestamp (called by TopologyGraph on BWR 0x0900 port ingress/return).
+    void latch_dc_port_time(uint8_t port, uint64_t bus_time_ns) noexcept;
+
+    // Processes a single EtherCAT datagram in place (zero-allocation, exact ETG.1000.4 WKC rules).
+    void process_datagram(proto::DatagramView& dg, uint64_t bus_time_ns);
+
+    // Advances local DC clock, checks Process Data Watchdog, and fires DC SYNC0 callbacks.
+    void step_time(uint64_t bus_time_ns);
+
+    // Force an AL error transition from the application/device layer (e.g. Watchdog or Sync error).
+    void raise_al_error(AlState fallback_state, uint16_t status_code);
+
+private:
+    bool read_physical(uint16_t ado, std::span<uint8_t> out, bool bitwise_or);
+    bool write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t bus_time_ns);
+    void process_logical(proto::DatagramView& dg, uint64_t bus_time_ns);
+
+    void update_dl_status_reg() noexcept;
+    void update_al_status_regs() noexcept;
+    void update_dc_system_time_regs() noexcept;
+    void handle_al_control_write(uint16_t req);
+    void handle_sii_command();
+    void handle_dc_frmw_write(std::span<const uint8_t> ref_time_bytes);
+    void try_load_next_tx_mailbox();
+    void reset_pd_watchdog(uint64_t bus_time_ns) noexcept;
+
+    void advance_local_clock(uint64_t bus_time_ns) noexcept;
+    [[nodiscard]] uint64_t pd_watchdog_timeout_ns() const noexcept;
+
+    std::array<uint8_t, kMemorySize> mem_{};
+    std::vector<uint8_t> sii_image_;
+    std::array<bool, 4> port_links_{false, false, false, false};
+
+    AlState al_state_ = AlState::Init;
+    bool al_error_ = false;
+    uint16_t al_status_code_ = al_status::kNoError;
+    bool require_dc_sync0_for_op_ = false;
+
+    // Watchdog tracking
+    uint64_t last_pd_rx_ns_ = 0;
+    bool pd_rx_seen_ = false;
+    bool pd_wdog_expired_ = false;
+    uint8_t pd_wdog_counter_ = 0;
+
+    // Mailbox TX queue for SM1
+    std::deque<std::vector<uint8_t>> mbx_tx_queue_;
+
+    // DC state
+    DcState dc_;
+    double clock_drift_ppm_ = 0.0;
+    double drift_accum_ns_ = 0.0;
+    uint64_t last_bus_time_ns_ = 0;
+    bool has_clock_anchor_ = false;
+
+    // Callbacks
+    MailboxRxCallback on_mailbox_rx_;
+    AlTransitionValidator al_validator_;
+    AlStateChangeCallback on_al_state_change_;
+    Sync0Callback on_sync0_;
+    ProcessDataRxCallback on_pd_rx_;
+};
+
+}  // namespace simucat::sim
