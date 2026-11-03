@@ -1,0 +1,66 @@
+# SimuCAT Phase 1 Reference Target: 3-Axis Schneider Lexium 18ME (23-bit CSP + 1ms DC SYNC0)
+name: "Lexium 18ME 3-Axis CSP + DC SYNC0"
+
+bus:
+  wire_delay_ns: 300
+  cycle_time_us: 1000
+  require_dc_sync0: true
+
+slaves:
+  - name: "axis_x"
+    type: "cia402_servo"
+    esi: "../esi/lexium18me_reference.xml"
+    station_alias: 101
+    serial_number: 180001
+    require_dc_sync0: true
+    clock_drift_ppm: 0.0
+    servo:
+      encoder_counts_per_rev: 8388608
+      max_velocity_cps: 500000000
+      max_acceleration_cps2: 5000000000
+      following_error_window: 2097152
+      following_error_timeout_ms: 0
+      soft_limit_min: -83886080
+      soft_limit_max: 83886080
+      hw_limit_neg: -100000000
+      hw_limit_pos: 100000000
+      brake_release_ms: 0.0
+
+  - name: "axis_y"
+    type: "cia402_servo"
+    esi: "../esi/lexium18me_reference.xml"
+    station_alias: 102
+    serial_number: 180002
+    require_dc_sync0: true
+    clock_drift_ppm: 15.0
+    servo:
+      encoder_counts_per_rev: 8388608
+      max_velocity_cps: 500000000
+      max_acceleration_cps2: 5000000000
+      following_error_window: 2097152
+      following_error_timeout_ms: 0
+      soft_limit_min: -83886080
+      soft_limit_max: 83886080
+      hw_limit_neg: -100000000
+      hw_limit_pos: 100000000
+      brake_release_ms: 0.0
+
+  - name: "axis_z"
+    type: "cia402_servo"
+    esi: "../esi/lexium18me_reference.xml"
+    station_alias: 103
+    serial_number: 180003
+    require_dc_sync0: true
+    clock_drift_ppm: -10.0
+    servo:
+      encoder_counts_per_rev: 8388608
+      max_velocity_cps: 300000000
+      max_acceleration_cps2: 3000000000
+      following_error_window: 2097152
+      following_error_timeout_ms: 0
+      soft_limit_min: -41943040
+      soft_limit_max: 41943040
+      hw_limit_neg: -50000000
+      hw_limit_pos: 50000000
+      brake_release_ms: 50.0
+      brake_engage_ms: 20.0

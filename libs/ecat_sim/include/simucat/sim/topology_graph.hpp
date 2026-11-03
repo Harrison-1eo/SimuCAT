@@ -1,0 +1,117 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "simucat/esi/esi_model.hpp"
+#include "simucat/proto/pcap_recorder.hpp"
+#include "simucat/sim/clock.hpp"
+#include "simucat/sim/coe_engine.hpp"
+#include "simucat/sim/device_behavior.hpp"
+#include "simucat/sim/esc_core.hpp"
+#include "simucat/sim/mailbox_router.hpp"
+#include "simucat/sim/transport.hpp"
+
+namespace simucat::sim {
+
+struct PortConnection {
+    int target_slave = -1;
+    uint8_t target_port = 0;
+    bool link_up = false;
+    uint32_t wire_delay_ns = 300U;
+};
+
+struct SlaveNode {
+    uint16_t index = 0;
+    std::string name;
+    std::optional<esi::EsiDevice> esi;
+
+    EscCore esc;
+    CoeObjectDict od;
+    MailboxRouter mailbox;
+    CoeEngine coe;
+    std::unique_ptr<IDeviceBehavior> behavior;
+
+    std::array<PortConnection, 4> ports{};
+
+    explicit SlaveNode(uint16_t idx, std::string node_name);
+    SlaveNode(const SlaveNode&) = delete;
+    SlaveNode& operator=(const SlaveNode&) = delete;
+    SlaveNode(SlaveNode&&) = delete;
+    SlaveNode& operator=(SlaveNode&&) = delete;
+
+    void wire_internal_callbacks(ISimClock& clock);
+    void run_device_cycle(double dt_sec);
+
+private:
+    uint64_t last_freerun_ns_ = 0;
+    bool has_freerun_ts_ = false;
+};
+
+// 4-Port ET1100 EtherCAT Virtual Bus Topology Graph (Phase 1 Daisy-Chain → Phase 2 Tree/HotConnect/Ring).
+class TopologyGraph {
+public:
+    explicit TopologyGraph(ISimClock& clock);
+
+    void set_pcap_recorder(proto::PcapRecorder* recorder) noexcept { pcap_ = recorder; }
+    void set_master_wire_delay_ns(uint32_t delay_ns) noexcept { master_wire_delay_ns_ = delay_ns; }
+
+    // Adds a slave node with optional ESI, compiled SII image, and behavior implementation.
+    SlaveNode& add_slave(std::string name,
+                         std::unique_ptr<IDeviceBehavior> behavior,
+                         std::optional<esi::EsiDevice> esi = std::nullopt,
+                         std::vector<uint8_t> sii_image = {});
+
+    // Connects two slaves on specific ET1100 ports (0..3) with physical cable propagation delay.
+    bool connect(std::size_t from_slave,
+                 uint8_t from_port,
+                 std::size_t to_slave,
+                 uint8_t to_port,
+                 uint32_t wire_delay_ns = 300U);
+
+    // Convenience helper: links slaves 0->1->2->... via Port 1 -> Port 0.
+    void connect_daisy_chain(uint32_t wire_delay_ns = 300U);
+
+    [[nodiscard]] std::size_t slave_count() const noexcept { return slaves_.size(); }
+    [[nodiscard]] SlaveNode& slave(std::size_t idx) { return *slaves_.at(idx); }
+    [[nodiscard]] const SlaveNode& slave(std::size_t idx) const { return *slaves_.at(idx); }
+
+    // Processes an incoming EtherCAT Ethernet II frame in-place (returns true if valid EtherCAT frame).
+    bool process_frame(std::span<uint8_t> eth_frame);
+
+    // Advances ESC DC clocks, Watchdogs, and SYNC0 device steps up to `now_ns`.
+    void step_to(uint64_t now_ns);
+
+    // Convenience: steps all slaves to current clock_->now_ns().
+    void step_now() { step_to(clock_.now_ns()); }
+
+    // Runs blocking transport event loop until `stop_flag` becomes true.
+    void serve_transport(ITransport& transport, std::atomic<bool>& stop_flag, int poll_timeout_ms = 1);
+
+    [[nodiscard]] uint64_t frames_processed() const noexcept {
+        return frames_processed_.load(std::memory_order_relaxed);
+    }
+
+private:
+    void forward_frame(std::size_t slave_idx,
+                       uint8_t in_port,
+                       proto::FrameView& view,
+                       bool has_bwr_0900,
+                       uint64_t& time_cursor_ns,
+                       std::vector<uint8_t>& visited_port_mask,
+                       std::size_t hops_remaining);
+
+    ISimClock& clock_;
+    proto::PcapRecorder* pcap_ = nullptr;
+    uint32_t master_wire_delay_ns_ = 300U;
+    std::vector<std::unique_ptr<SlaveNode>> slaves_;
+    std::atomic<uint64_t> frames_processed_{0};
+};
+
+}  // namespace simucat::sim
