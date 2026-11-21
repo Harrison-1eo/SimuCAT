@@ -1,0 +1,33 @@
+# SimuCAT L3 Integration & SOEM/tshark Verification Environment
+# Usage:
+#   docker build -f docker/Dockerfile.dev -t simucat-dev .
+#   docker run --rm --cap-add=NET_ADMIN -it -v $(pwd):/workspace simucat-dev
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    ninja-build \
+    git \
+    iproute2 \
+    net-tools \
+    tshark \
+    tcpdump \
+    python3 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build and install pinned upstream SOEM v1.4.0 (Simple Open EtherCAT Master)
+RUN git clone --depth 1 --branch v1.4.0 https://github.com/OpenEtherCATsociety/SOEM.git /opt/soem \
+    && cmake -S /opt/soem -B /opt/soem/build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr/local \
+    && cmake --build /opt/soem/build \
+    && cmake --install /opt/soem/build \
+    && cp /opt/soem/build/test/linux/slaveinfo/slaveinfo /usr/local/bin/slaveinfo \
+    && ldconfig
+
+WORKDIR /workspace
+
+CMD ["/bin/bash"]

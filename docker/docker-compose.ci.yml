@@ -1,0 +1,18 @@
+services:
+  simucat-ci:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.dev
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - ..:/workspace
+    working_dir: /workspace
+    command: >
+      bash -lc "
+        cmake --preset linux-release &&
+        cmake --build --preset linux-release &&
+        ctest --preset linux-release &&
+        bash tests/integration/run_soem_test.sh
+      "
