@@ -25,30 +25,30 @@ enum class Cia402State : uint8_t {
 // Configuration parameters for Lexium 18ME (and general CiA 402 servos)
 struct Cia402ServoConfig {
     std::string axis_name = "axis_0";
-    uint32_t vendor_id = 0x0800005AU;       // Schneider Electric
-    uint32_t product_code = 0x00011801U;    // Lexium 18ME reference
-    uint32_t revision_no = 0x00010000U;
-    uint32_t serial_no = 1001U;
+    uint32_t vendor_id = 0x00000BC6U;       // Schneider Electric (LXM18ME V001)
+    uint32_t product_code = 0x00096041U;    // LXM18ME_EtherCAT
+    uint32_t revision_no = 0x00000001U;
+    uint32_t serial_no = 0U;
 
-    // 23-bit optical encoder = 8,388,608 counts/rev
-    uint32_t encoder_counts_per_rev = 8'388'608U;
+    // 23-bit optical encoder = 8,388,608 counts/rev.  Position/velocity
+    // telemetry and the CiA 402 objects use user (shaft) units.  The 6091h
+    // gear ratio converts these to internal motor counts.
     uint32_t gear_motor_revs = 1U;
     uint32_t gear_shaft_revs = 1U;
-    uint32_t feed_constant = 8'388'608U;
 
     int32_t initial_position = 0;
-    double max_velocity_cps = 500'000'000.0;        // ~60 rev/s = 3600 RPM at 23-bit
+    double max_velocity_cps = 104'857'600.0;        // ESI default for object 607Fh
     double max_acceleration_cps2 = 5'000'000'000.0; // rapid servo response
-    double quick_stop_decel_cps2 = 10'000'000'000.0;
+    double quick_stop_decel_cps2 = 2'147'483'647.0; // ESI default for object 6085h
 
-    // Safety & protection limits
-    uint32_t following_error_window = 2'097'152U;   // 0.25 rev (2^21 counts)
-    uint16_t following_error_timeout_ms = 0U;       // 0 = immediate trip on violation
-    uint32_t enable_jump_threshold = 1'048'576U;    // 0.125 rev first-cycle jump protection
+    // Safety & protection limits (ESI defaults where available)
+    uint32_t following_error_window = 1'048'576U;   // 6065h: 0x100000
+    uint16_t following_error_timeout_ms = 0U;       // 6066h: 0 = immediate trip on violation
+    uint32_t enable_jump_threshold = 1'048'576U;    // simulator first-cycle jump protection
 
     bool enable_soft_limits = true;
-    int32_t soft_limit_min = -100'000'000;
-    int32_t soft_limit_max =  100'000'000;
+    int32_t soft_limit_min = INT32_MIN;
+    int32_t soft_limit_max = INT32_MAX;
     bool fault_on_soft_limit = false;               // false = clamp, true = fault 0x8612
 
     bool enable_hw_limits = true;
@@ -67,7 +67,8 @@ inline constexpr uint16_t kHardwareLimit    = 0x7300U;
 inline constexpr uint16_t kFollowingError   = 0x8611U;
 inline constexpr uint16_t kSoftLimitExceed  = 0x8612U;
 inline constexpr uint16_t kEnableJumpError  = 0x8611U;  // Lexium reports following/cmd jump as 0x8611
-inline constexpr uint16_t kExternalFault    = 0xFF01U;
+inline constexpr uint16_t kExternalFault         = 0xFF01U;
+inline constexpr uint16_t kParameterIncompatible = 0x6320U;
 }  // namespace cia402_err
 
 // Schneider Lexium 18ME 23-bit CSP CiA 402 Servo Drive Model
@@ -87,7 +88,8 @@ public:
     [[nodiscard]] uint16_t error_code() const noexcept { return error_code_; }
     [[nodiscard]] int32_t actual_position() const noexcept;
     [[nodiscard]] int32_t actual_velocity() const noexcept;
-    [[nodiscard]] int32_t following_error() const noexcept { return following_error_; }
+    // Following error in user units, matching 0x60F4h.
+    [[nodiscard]] int32_t following_error() const noexcept;
     [[nodiscard]] uint32_t digital_inputs() const noexcept { return digital_inputs_; }
     [[nodiscard]] bool brake_released() const noexcept { return brake_released_; }
     [[nodiscard]] const Cia402ServoConfig& config() const noexcept { return cfg_; }
@@ -101,6 +103,7 @@ private:
     void update_pds_state_machine(uint16_t controlword, double dt_sec);
     void update_csp_physics(double motor_target, double scale, double dt_sec);
     void update_deceleration(double decel_cps2, double dt_sec);
+    bool finish_stop_with_brake(Cia402State next_state, double dt_sec);
     void trigger_fault(uint16_t code) noexcept;
     [[nodiscard]] double compute_position_scale() const noexcept;
     [[nodiscard]] uint16_t compute_statusword() const noexcept;

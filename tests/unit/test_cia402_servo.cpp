@@ -97,7 +97,7 @@ TEST_CASE("23-bit CSP tracking, electronic gear ratio, and first-cycle jump prot
     // Hold 50 cycles so the sudden 83.8M cps hard-stop decelerates cleanly at 5e9 cps^2 and settles dead-on
     for (int i = 0; i < 50; ++i) h.step(0x000FU, kHalfRev);
     CHECK_NEAR(h.od.get_i32(0x6064U, 0U), kHalfRev, 100);
-    CHECK_NEAR(h.servo->actual_position(), 8'388'608, 200);
+    CHECK_NEAR(h.servo->actual_position(), kHalfRev, 100);
 
     // 2. Enable first-cycle jump protection: commanding huge step on enable trips 0x8611!
     ServoHarness h2;
@@ -224,7 +224,7 @@ TEST_CASE("CiA 402 regressions: soft-limit clamp no false 0x8611, extreme int32 
     for (int i = 0; i < 30; ++i) h3.step(0x000FU, 40'000);
     CHECK_EQ(h3.servo->error_code(), 0U);
     CHECK_NEAR(h3.od.get_i32(0x6064U, 0U), 40'000, 100);
-    CHECK_NEAR(h3.servo->actual_position(), 400'000, 1000);
+    CHECK_NEAR(h3.servo->actual_position(), 40'000, 100);
 }
 
 int main() {
