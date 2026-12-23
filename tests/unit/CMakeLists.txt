@@ -5,6 +5,8 @@ set(SIMUCAT_UNIT_TESTS
     test_coe_sdo
     test_cia402_servo
     test_transport_and_e2e
+    test_hardening
+    test_release_gates
 )
 
 foreach(test_name ${SIMUCAT_UNIT_TESTS})
@@ -21,3 +23,17 @@ foreach(test_name ${SIMUCAT_UNIT_TESTS})
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     )
 endforeach()
+
+if(UNIX)
+    add_test(NAME cli_contract
+        COMMAND bash ${CMAKE_SOURCE_DIR}/tests/integration/cli_contract.sh
+                $<TARGET_FILE:simucat_cli> ${CMAKE_SOURCE_DIR}
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME pcap_auditor_contract
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/tests/integration/test_pcap_auditor.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+endif()
