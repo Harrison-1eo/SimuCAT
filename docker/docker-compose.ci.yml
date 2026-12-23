@@ -6,13 +6,24 @@ services:
     cap_add:
       - NET_ADMIN
       - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    pids_limit: 512
+    mem_limit: 2g
+    tmpfs:
+      - /tmp:size=1024m,mode=1777,exec
     volumes:
-      - ..:/workspace
+      - ..:/workspace:ro
     working_dir: /workspace
     command: >
       bash -lc "
+        mkdir -p /tmp/src &&
+        (cd /workspace && tar --exclude='./build' --exclude='./.git' -cf - .) |
+          tar -C /tmp/src -xf - &&
+        cd /tmp/src &&
         cmake --preset linux-release &&
-        cmake --build --preset linux-release &&
-        ctest --preset linux-release &&
+        cmake --build --preset linux-release -- -j4 &&
+        ctest --preset linux-release --output-on-failure &&
         bash tests/integration/run_soem_test.sh
       "

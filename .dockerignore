@@ -1,0 +1,12 @@
+.git
+.github
+build
+out
+*.pcap
+*.bin
+*.o
+*.a
+*.so
+.vscode
+.idea
+compile_commands.json
