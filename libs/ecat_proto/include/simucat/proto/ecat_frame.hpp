@@ -89,11 +89,26 @@ enum class Command : uint8_t {
     return cmd == Command::LRD || cmd == Command::LWR || cmd == Command::LRW;
 }
 
+// ETG.1000.4 restricts the data length of broadcast and read-multiple-write
+// commands to 32 bytes. Other commands are limited only by the Ethernet frame.
+[[nodiscard]] constexpr std::size_t max_command_data_length(Command cmd) noexcept {
+    switch (cmd) {
+        case Command::NOP:
+            return 0U;
+        case Command::BRD:
+        case Command::BWR:
+        case Command::BRW:
+        case Command::ARMW:
+        case Command::FRMW:
+            return 32U;
+        default:
+            return kMaxEcatPayloadSize - kDatagramOverhead;
+    }
+}
+
 // Zero-copy mutable view of a single EtherCAT datagram inside an Ethernet frame.
 class DatagramView {
 public:
-    explicit DatagramView(std::span<uint8_t> raw) noexcept : raw_(raw) {}
-
     [[nodiscard]] Command cmd() const noexcept { return static_cast<Command>(raw_[0]); }
     [[nodiscard]] uint8_t raw_cmd() const noexcept { return raw_[0]; }
     [[nodiscard]] uint8_t idx() const noexcept { return raw_[1]; }
@@ -150,6 +165,9 @@ public:
     }
 
 private:
+    friend class FrameView;
+    explicit DatagramView(std::span<uint8_t> raw) noexcept : raw_(raw) {}
+
     std::span<uint8_t> raw_;
 };
 
@@ -170,7 +188,7 @@ public:
 
     // Iterates all datagrams zero-allocation in place.
     template <typename Fn>
-    void for_each_datagram(Fn&& fn) noexcept {
+    void for_each_datagram(Fn&& fn) {
         std::size_t pos = kEthHeaderSize + kEcatHeaderSize;
         const std::size_t end = kEthHeaderSize + kEcatHeaderSize + ecat_len_;
         while (pos < end) {
