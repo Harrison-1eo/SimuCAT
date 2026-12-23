@@ -83,8 +83,10 @@ struct EsiDcOpMode {
     std::string desc;
     uint16_t assign_activate = 0;
     uint32_t cycle_time_sync0 = 0;
+    uint32_t cycle_time_sync0_factor = 0;
     int32_t shift_time_sync0 = 0;
     uint32_t cycle_time_sync1 = 0;
+    uint32_t cycle_time_sync1_factor = 0;
     int32_t shift_time_sync1 = 0;
 };
 
@@ -93,9 +95,18 @@ struct EsiObjectSubItem {
     std::string name;
     std::string type;
     uint32_t bit_size = 0;
+    uint32_t bit_offset = 0;
     std::string default_data;
+    std::string default_string;
     std::string access;       // "ro", "rw", "wo"
+    std::string access_restriction;  // e.g. "PreOP"
     std::string pdo_mapping;  // "R", "T", "RT", ""
+};
+
+struct EsiDataType {
+    std::string name;
+    uint32_t bit_size = 0;
+    std::vector<EsiObjectSubItem> sub_items;
 };
 
 struct EsiObject {
@@ -104,6 +115,7 @@ struct EsiObject {
     std::string type;
     uint32_t bit_size = 0;
     std::string default_data;
+    std::string default_string;
     std::string access;
     std::string pdo_mapping;
     std::vector<EsiObjectSubItem> sub_items;
@@ -129,6 +141,7 @@ struct EsiDevice {
     std::vector<EsiPdo> tx_pdos;
     EsiMailbox mailbox;
     std::vector<EsiDcOpMode> dc_op_modes;
+    std::vector<EsiDataType> data_types;
     std::vector<EsiObject> objects;
 };
 
@@ -149,9 +162,16 @@ struct EsiParseResult {
 // ETG.2000 numeric helpers (support "#x1A00", "0x1A00", decimal)
 [[nodiscard]] std::optional<uint64_t> parse_esi_uint(std::string_view text) noexcept;
 [[nodiscard]] std::optional<int64_t> parse_esi_int(std::string_view text) noexcept;
+[[nodiscard]] std::optional<std::vector<uint8_t>> parse_hex_bytes_checked(std::string_view hex);
 [[nodiscard]] std::vector<uint8_t> parse_hex_bytes(std::string_view hex);
 
 [[nodiscard]] EsiParseResult parse_esi_string(std::string_view xml);
 [[nodiscard]] EsiParseResult parse_esi_file(const std::string& filepath);
+
+// Returns an empty string when `device` has the minimum capability set needed
+// by the Phase 1 Lexium CSP target (SM0..3, FMMUs, Rx/Tx PDOs, dictionary,
+// CoE mailbox and DC modes).  Used to fail closed in the CLI and loader rather
+// than reporting CRC-success for a structurally unusable device.
+[[nodiscard]] std::string phase1_device_error(const EsiDevice& device);
 
 }  // namespace simucat::esi
