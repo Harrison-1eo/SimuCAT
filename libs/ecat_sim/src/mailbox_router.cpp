@@ -51,12 +51,14 @@ bool MailboxRouter::send_mailbox(MailboxType type, uint16_t address, std::span<c
     hdr.channel = 0;
     hdr.priority = 0;
     hdr.type = type;
-    hdr.counter = next_tx_counter();
+    hdr.counter = static_cast<uint8_t>((tx_counter_ % 7U) + 1U);
     hdr.encode(frame);
     if (!payload.empty()) {
         std::memcpy(frame.data() + kMailboxHeaderSize, payload.data(), payload.size());
     }
-    return esc_.push_mailbox_tx(frame);
+    if (!esc_.push_mailbox_tx(frame)) return false;
+    tx_counter_ = hdr.counter;
+    return true;
 }
 
 void MailboxRouter::on_sm0_receive(std::span<const uint8_t> sm0_raw) {
@@ -68,7 +70,8 @@ void MailboxRouter::on_sm0_receive(std::span<const uint8_t> sm0_raw) {
     if (hdr.length == 0U || kMailboxHeaderSize + hdr.length > sm0_raw.size()) {
         // Send Mailbox Error: Invalid Size (detail = 0x0004)
         std::array<uint8_t, 4> err_body{};
-        proto::write_u16_le(err_body.data() + 0, 0x0001U);  // Type = Mailbox Error
+        proto::write_u16_le(err_body.data() + 0,
+                            static_cast<uint16_t>(static_cast<uint8_t>(hdr.type)));  // Type = original service
         proto::write_u16_le(err_body.data() + 2, 0x0004U);  // Detail = Invalid Size
         send_mailbox(MailboxType::Error, reply_addr, err_body);
         return;
@@ -79,8 +82,9 @@ void MailboxRouter::on_sm0_receive(std::span<const uint8_t> sm0_raw) {
     if (idx >= handlers_.size() || handlers_[idx] == nullptr) {
         // Send Mailbox Error: Unsupported Protocol (detail = 0x0002)
         std::array<uint8_t, 4> err_body{};
-        proto::write_u16_le(err_body.data() + 0, 0x0001U);
-        proto::write_u16_le(err_body.data() + 2, 0x0002U);
+        proto::write_u16_le(err_body.data() + 0,
+                            static_cast<uint16_t>(static_cast<uint8_t>(hdr.type)));  // Type = original service
+        proto::write_u16_le(err_body.data() + 2, 0x0002U);  // Detail = Unsupported Protocol
         send_mailbox(MailboxType::Error, reply_addr, err_body);
         return;
     }

@@ -6,8 +6,10 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "simucat/esi/esi_model.hpp"
 #include "simucat/sim/mailbox_router.hpp"
 
 namespace simucat::sim {
@@ -85,6 +87,10 @@ struct MappedPdoEntry {
 // CoE Object Dictionary with dynamic RxPDO/TxPDO mapping support (0x1C12/0x1C13/0x1600/0x1A00).
 class CoeObjectDict {
 public:
+    // Adds/overrides all object dictionary entries described by an ESI device,
+    // including default values, access flags and PDO mapping metadata.
+    void load_esi_device(const esi::EsiDevice& device);
+
     OdObject& ensure_object(uint16_t index, std::string name, uint8_t obj_code, uint16_t data_type);
 
     OdSubEntry& add_entry(uint16_t index,
@@ -129,6 +135,16 @@ public:
     // Rebuilds cached RxPDO / TxPDO active mappings from 0x1C12/0x1C13 and 0x1600../0x1A00..
     void rebuild_pdo_maps();
 
+    // Optional process-data capacities from the live SM2/SM3 configuration.
+    void set_pdo_limits(std::size_t rx_bytes, std::size_t tx_bytes) noexcept {
+        rx_pdo_limit_bytes_ = rx_bytes;
+        tx_pdo_limit_bytes_ = tx_bytes;
+        pdo_limits_set_ = true;
+    }
+
+    // Returns 0 or a standard SDO Abort Code if an active mapping is invalid.
+    [[nodiscard]] uint32_t validate_pdo_configuration() const;
+
     [[nodiscard]] const std::vector<MappedPdoEntry>& rx_pdo_map() const noexcept { return rx_pdo_map_; }
     [[nodiscard]] const std::vector<MappedPdoEntry>& tx_pdo_map() const noexcept { return tx_pdo_map_; }
     [[nodiscard]] std::size_t rx_pdo_byte_size() const noexcept { return rx_pdo_bytes_; }
@@ -144,6 +160,9 @@ private:
     std::vector<MappedPdoEntry> tx_pdo_map_;
     std::size_t rx_pdo_bytes_ = 0;
     std::size_t tx_pdo_bytes_ = 0;
+    std::size_t rx_pdo_limit_bytes_ = 0;
+    std::size_t tx_pdo_limit_bytes_ = 0;
+    bool pdo_limits_set_ = false;
 };
 
 // Full CoE Server implementing SDO Expedited, Segmented, Complete Access, and SDO Info.
@@ -154,6 +173,14 @@ public:
     void set_max_mailbox_bytes(uint16_t bytes) noexcept { max_mailbox_bytes_ = bytes; }
     void set_mailbox_size_provider(std::function<uint16_t()> fn) { mailbox_size_provider_ = std::move(fn); }
     void set_is_preop_provider(std::function<bool()> fn) { is_preop_ = std::move(fn); }
+    // Returns {free mailbox TX queue slots, free queued bytes}; used to fail an
+    // ODList as a whole rather than silently losing trailing fragments.
+    void set_tx_budget_provider(
+        std::function<std::pair<std::size_t, std::size_t>()> fn) {
+        tx_budget_provider_ = std::move(fn);
+    }
+    // AL INIT aborts any in-flight segmented SDO transaction on this slave.
+    void reset_sdo_session() noexcept;
 
     void on_mailbox_message(const MailboxHeader& hdr,
                             std::span<const uint8_t> payload,
@@ -187,6 +214,7 @@ private:
     uint16_t max_mailbox_bytes_ = 128;
     std::function<uint16_t()> mailbox_size_provider_;
     std::function<bool()> is_preop_;
+    std::function<std::pair<std::size_t, std::size_t>()> tx_budget_provider_;
     SegmentedState seg_;
 };
 

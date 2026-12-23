@@ -89,7 +89,7 @@ TEST_CASE("CoE SDO Segmented Upload and Download across small mailbox with toggl
     CHECK_EQ(*rig.master->fpwr(0x1001U, 0x080AU, sz24), 1U);  // SM1 length = 24
 
     // Segmented Upload (40 bytes across >2 segments)
-    auto up = rig.master->sdo_upload(0x1001U, 0x2000U, 0U, false, 0x1000U, 24U, 0x1080U, 24U);
+    auto up = rig.master->sdo_upload(0x1001U, 0x2000U, 0U, false, 0x1000U, 24U, 0x1400U, 24U);
     REQUIRE(up.ok);
     std::string got(up.data.begin(), up.data.end());
     CHECK_EQ(got, long_str);
@@ -97,10 +97,10 @@ TEST_CASE("CoE SDO Segmented Upload and Download across small mailbox with toggl
     // Segmented Download (40 bytes across >2 segments)
     const std::string updated = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd";
     std::span<const uint8_t> upd_span(reinterpret_cast<const uint8_t*>(updated.data()), updated.size());
-    auto dl = rig.master->sdo_download(0x1001U, 0x2000U, 0U, upd_span, false, 0x1000U, 24U, 0x1080U, 24U);
+    auto dl = rig.master->sdo_download(0x1001U, 0x2000U, 0U, upd_span, false, 0x1000U, 24U, 0x1400U, 24U);
     REQUIRE(dl.ok);
 
-    auto up2 = rig.master->sdo_upload(0x1001U, 0x2000U, 0U, false, 0x1000U, 24U, 0x1080U, 24U);
+    auto up2 = rig.master->sdo_upload(0x1001U, 0x2000U, 0U, false, 0x1000U, 24U, 0x1400U, 24U);
     REQUIRE(up2.ok);
     CHECK_EQ(std::string(up2.data.begin(), up2.data.end()), updated);
 
@@ -118,7 +118,7 @@ TEST_CASE("CoE SDO Segmented Upload and Download across small mailbox with toggl
     std::copy(init_req.begin(), init_req.end(), mbx.begin() + 6);
     rig.master->fpwr(0x1001U, 0x1000U, mbx);
     std::vector<uint8_t> rbuf(24, 0);
-    rig.master->fprd(0x1001U, 0x1080U, rbuf);  // consume initiate response
+    rig.master->fprd(0x1001U, 0x1400U, rbuf);  // consume initiate response
 
     std::vector<uint8_t> bad_seg(10, 0);
     proto::write_u16_le(bad_seg.data(), 0x2000U);
@@ -127,7 +127,7 @@ TEST_CASE("CoE SDO Segmented Upload and Download across small mailbox with toggl
     hdr.encode(mbx);
     std::copy(bad_seg.begin(), bad_seg.end(), mbx.begin() + 6);
     rig.master->fpwr(0x1001U, 0x1000U, mbx);
-    rig.master->fprd(0x1001U, 0x1080U, rbuf);
+    rig.master->fprd(0x1001U, 0x1400U, rbuf);
     CHECK_EQ(rbuf[8], 0x80U);  // SDO Abort
     CHECK_EQ(proto::read_u32_le(rbuf.data() + 12), sim::sdo_abort::kToggleBitNotAlternated);
 }
@@ -135,13 +135,19 @@ TEST_CASE("CoE SDO Segmented Upload and Download across small mailbox with toggl
 TEST_CASE("CoE SDO Complete Access dynamically remaps RxPDO/TxPDO") {
     TestRig rig;
 
-    // Upload 0x1C12 Complete Access (sub0 padded 2B + sub1 0x1600 2B = 4 bytes)
+    // Upload 0x1C12 Complete Access: factory assignment is 1701h.
     auto ca_up = rig.master->sdo_upload(0x1001U, 0x1C12U, 0U, true);
     REQUIRE(ca_up.ok);
     REQUIRE(ca_up.data.size() == 4U);
     CHECK_EQ(ca_up.data[0], 1U);
     CHECK_EQ(ca_up.data[1], 0U);
-    CHECK_EQ(proto::read_u16_le(ca_up.data.data() + 2), 0x1600U);
+    CHECK_EQ(proto::read_u16_le(ca_up.data.data() + 2), 0x1701U);
+
+    // Select the variable mappings 1600h/1A00h through Complete Access.
+    std::vector<uint8_t> ca_rx_assign = {1U, 0U, 0x00U, 0x16U};
+    std::vector<uint8_t> ca_tx_assign = {1U, 0U, 0x00U, 0x1AU};
+    CHECK(rig.master->sdo_download(0x1001U, 0x1C12U, 0U, ca_rx_assign, true).ok);
+    CHECK(rig.master->sdo_download(0x1001U, 0x1C13U, 0U, ca_tx_assign, true).ok);
 
     // Download 0x1600 Complete Access with compact 6-byte mapping: Controlword(16) + TargetPos(32)
     std::vector<uint8_t> ca_1600(2 + 2 * 4, 0);
@@ -171,6 +177,7 @@ TEST_CASE("CoE SDO Complete Access dynamically remaps RxPDO/TxPDO") {
     CHECK_EQ(ab_new.abort_code, sim::sdo_abort::kInvalidStateForAccess);
 
     // Regression C2: writing count=255 (0xFF) to 0x1C12:0 in PREOP must abort cleanly (no uint8_t infinite loop!)
+    CHECK(rig.master->request_al_state(0x1001U, sim::AlState::SafeOp));
     CHECK(rig.master->request_al_state(0x1001U, sim::AlState::PreOp));
     std::array<uint8_t, 1> bad_cnt = {0xFFU};
     auto ab_255 = rig.master->sdo_download(0x1001U, 0x1C12U, 0U, bad_cnt, false);
@@ -185,7 +192,7 @@ TEST_CASE("CoE SDO Information Service: OD List (multi-fragment), Object Desc, E
     std::array<uint8_t, 2> sz32{};
     proto::write_u16_le(sz32.data(), 32U);
     CHECK_EQ(*rig.master->fpwr(0x1001U, 0x080AU, sz32), 1U);
-    auto all_objs = rig.master->sdo_info_od_list(0x1001U, 1U, 0x1000U, 128U, 0x1080U, 32U);
+    auto all_objs = rig.master->sdo_info_od_list(0x1001U, 1U, 0x1000U, 256U, 0x1400U, 32U);
     CHECK(all_objs.size() >= 20U);
     CHECK(std::find(all_objs.begin(), all_objs.end(), 0x6040U) != all_objs.end());
     CHECK(std::find(all_objs.begin(), all_objs.end(), 0x6064U) != all_objs.end());
@@ -206,6 +213,34 @@ TEST_CASE("CoE SDO Information Service: OD List (multi-fragment), Object Desc, E
     CHECK_EQ(edesc.bit_length, 32U);
     CHECK_EQ(edesc.data_type, sim::coe_type::kInt32);
     CHECK((edesc.obj_access & 0x0080U) != 0U);  // TxPDO mappable flag
+}
+
+
+TEST_CASE("CoE rejects invalid PDO mappings and Write-Only Complete Access leaks") {
+    TestRig rig;
+
+    // Activate the variable RxPDO mapping 1600h.
+    std::vector<uint8_t> ca_assign = {1U, 0U, 0x00U, 0x16U};
+    CHECK(rig.master->sdo_download(0x1001U, 0x1C12U, 0U, ca_assign, true).ok);
+
+    // 0x1018:1 is a read-only Vendor ID and is not RxPDO-mappable.
+    std::array<uint8_t, 4> bad_map{};
+    proto::write_u32_le(bad_map.data(), 0x10180120U);
+    auto rejected = rig.master->sdo_download(0x1001U, 0x1600U, 1U, bad_map);
+    CHECK(!rejected.ok);
+    CHECK_EQ(rejected.abort_code, sim::sdo_abort::kCannotMapToPdo);
+    CHECK_EQ(rig.bus.slave(0).od.get_u32(0x1600U, 1U), 0x60400010U);
+
+    // A record with a Write-Only subindex must not leak that value via CA.
+    rig.bus.slave(0).od.add_u8(0x2200U, 0U, "Count", 2U, sim::OdAccess::RW);
+    rig.bus.slave(0).od.add_u16(0x2200U, 1U, "Visible", 0x1111U, sim::OdAccess::RW);
+    rig.bus.slave(0).od.add_u16(0x2200U, 2U, "Secret", 0xCAFEU, sim::OdAccess::WO);
+    auto single = rig.master->sdo_upload(0x1001U, 0x2200U, 2U);
+    CHECK(!single.ok);
+    CHECK_EQ(single.abort_code, sim::sdo_abort::kWriteOnlyObject);
+    auto ca = rig.master->sdo_upload(0x1001U, 0x2200U, 0U, true);
+    CHECK(!ca.ok);
+    CHECK_EQ(ca.abort_code, sim::sdo_abort::kWriteOnlyObject);
 }
 
 int main() {
