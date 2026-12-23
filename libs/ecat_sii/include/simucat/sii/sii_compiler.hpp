@@ -28,6 +28,12 @@ struct SiiCompileOptions {
     uint32_t min_eeprom_bytes = 2048;  // 16 Kbit default
 };
 
+struct SiiCompileResult {
+    bool ok = false;
+    std::string error;
+    std::vector<uint8_t> image;
+};
+
 struct SiiParsedPdo {
     uint16_t index = 0;
     uint8_t sync_manager = 0;
@@ -45,8 +51,10 @@ struct SiiParsedPdo {
 struct SiiSummary {
     bool valid = false;
     bool crc_ok = false;
+    bool structure_ok = false;
     uint8_t stored_crc = 0;
     uint8_t computed_crc = 0;
+    std::string error;
     uint16_t station_alias = 0;
     uint32_t vendor_id = 0;
     uint32_t product_code = 0;
@@ -57,7 +65,7 @@ struct SiiSummary {
     uint16_t tx_mbox_offset = 0;
     uint16_t tx_mbox_size = 0;
     uint16_t mbox_protocols = 0;
-    uint16_t eeprom_size_kbit = 0;
+    uint32_t eeprom_size_kbit = 0;
     std::string device_name;
     std::vector<std::string> strings;
     uint8_t coe_details = 0;
@@ -70,8 +78,13 @@ struct SiiSummary {
 class SiiCompiler {
 public:
     // Compiles an EsiDevice into a standards-compliant SII EEPROM binary image.
+    // Returns an empty vector when the input cannot be represented safely;
+    // use compile_checked() when a diagnostic message is required.
     [[nodiscard]] static std::vector<uint8_t> compile(const esi::EsiDevice& device,
                                                       const SiiCompileOptions& opts = {});
+
+    [[nodiscard]] static SiiCompileResult compile_checked(const esi::EsiDevice& device,
+                                                          const SiiCompileOptions& opts = {});
 
     // Parses and validates an SII EEPROM binary image (including CRC-8 and all TLV categories).
     [[nodiscard]] static SiiSummary parse(std::span<const uint8_t> image);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <set>
 
 #include "simucat/proto/endian.hpp"
 
@@ -19,7 +20,8 @@ public:
                 return static_cast<uint8_t>(i + 1);
             }
         }
-        if (strings_.size() >= 254) {
+        if (s.size() > 255U || strings_.size() >= 255U) {
+            overflow_ = true;
             return 0;
         }
         strings_.push_back(s);
@@ -27,9 +29,11 @@ public:
     }
 
     [[nodiscard]] const std::vector<std::string>& all() const noexcept { return strings_; }
+    [[nodiscard]] bool overflowed() const noexcept { return overflow_; }
 
 private:
     std::vector<std::string> strings_;
+    bool overflow_ = false;
 };
 
 uint8_t map_datatype_code(const std::string& dt) {
@@ -75,16 +79,18 @@ uint16_t encode_physical_ports(const std::string& physics) noexcept {
     return val;
 }
 
-void append_category(std::vector<uint8_t>& buf, uint16_t type, const std::vector<uint8_t>& payload) {
-    if (payload.empty()) return;
+bool append_category(std::vector<uint8_t>& buf, uint16_t type, const std::vector<uint8_t>& payload) {
+    if (payload.empty()) return true;
     const std::size_t padded_bytes = (payload.size() + 1U) & ~std::size_t{1U};
+    if ((padded_bytes / 2U) > 0xFFFFU) return false;
     const uint16_t word_size = static_cast<uint16_t>(padded_bytes / 2U);
 
     const std::size_t start = buf.size();
-    buf.resize(start + 4U + padded_bytes, 0U);
+    buf.resize(start + 4U + padded_bytes, 0xFFU);
     proto::write_u16_le(buf.data() + start, type);
     proto::write_u16_le(buf.data() + start + 2, word_size);
     std::memcpy(buf.data() + start + 4, payload.data(), payload.size());
+    return true;
 }
 
 std::vector<uint8_t> build_pdo_category_payload(const std::vector<esi::EsiPdo>& pdos,
@@ -140,6 +146,44 @@ uint8_t compute_sii_crc8(std::span<const uint8_t> data) noexcept {
 
 std::vector<uint8_t> SiiCompiler::compile(const esi::EsiDevice& device,
                                           const SiiCompileOptions& opts) {
+    return compile_checked(device, opts).image;
+}
+
+SiiCompileResult SiiCompiler::compile_checked(const esi::EsiDevice& device,
+                                              const SiiCompileOptions& opts) {
+    SiiCompileResult result;
+    auto fail = [&result](std::string message) {
+        result.ok = false;
+        result.error = std::move(message);
+        result.image.clear();
+        return result;
+    };
+    constexpr uint32_t kMaxEepromBytes = 65536U;
+    if (opts.min_eeprom_bytes > kMaxEepromBytes) {
+        return fail("min_eeprom_bytes exceeds 64 KiB SII limit");
+    }
+    if (device.eeprom_byte_size > kMaxEepromBytes) {
+        return fail("Eeprom.ByteSize exceeds 64 KiB SII limit");
+    }
+    if (device.eeprom_config_data.size() > 14U) {
+        return fail("Eeprom.ConfigData exceeds the 14-byte header area");
+    }
+    if (const std::string capability = esi::phase1_device_error(device); !capability.empty()) {
+        return fail(capability);
+    }
+    auto validate_pdos = [&fail](const std::vector<esi::EsiPdo>& pdos) -> bool {
+        for (const auto& pdo : pdos) {
+            if (pdo.entries.size() > 255U) {
+                fail("PDO has more than 255 entries");
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!validate_pdos(device.tx_pdos) || !validate_pdos(device.rx_pdos)) {
+        return result;
+    }
+
     // 1. Pre-populate string table in deterministic order
     StringTable str_tab;
     const uint8_t group_idx = str_tab.intern(device.group_type.empty() ? "Servo" : device.group_type);
@@ -160,16 +204,30 @@ std::vector<uint8_t> SiiCompiler::compile(const esi::EsiDevice& device,
             proto::write_u32_le(dc_payload.data() + off + 0, op.cycle_time_sync0);
             proto::write_i32_le(dc_payload.data() + off + 4, op.shift_time_sync0);
             proto::write_i32_le(dc_payload.data() + off + 8, op.shift_time_sync1);
-            const int16_t sync1_factor =
-                (op.cycle_time_sync0 > 0U && op.cycle_time_sync1 > 0U)
-                    ? static_cast<int16_t>(op.cycle_time_sync1 / op.cycle_time_sync0)
-                    : 0;
-            proto::write_i16_le(dc_payload.data() + off + 12, sync1_factor);
+            const uint32_t sync1_factor = op.cycle_time_sync1 > 0U
+                                                ? op.cycle_time_sync1_factor
+                                                : 0U;
+            if (op.cycle_time_sync0_factor > 0xFFFFU || sync1_factor > 0xFFFFU) {
+                return fail("DC Sync cycle factor exceeds 16-bit SII range");
+            }
+            proto::write_u16_le(dc_payload.data() + off + 12,
+                                static_cast<uint16_t>(sync1_factor));
             proto::write_u16_le(dc_payload.data() + off + 14, op.assign_activate);
-            proto::write_i16_le(dc_payload.data() + off + 16, 0);  // Sync0 cycle factor
+            proto::write_u16_le(dc_payload.data() + off + 16,
+                                static_cast<uint16_t>(op.cycle_time_sync0_factor));
             dc_payload[off + 18] = dc_name_idx;
             dc_payload[off + 19] = dc_desc_idx;
         }
+    }
+    if (str_tab.overflowed()) {
+        return fail("SII string table exceeds 255 entries or a name exceeds 255 bytes");
+    }
+    const auto fits_category = [](std::size_t bytes) {
+        return bytes == 0U || (((bytes + 1U) / 2U) <= 0xFFFFU);
+    };
+    if (!fits_category(txpdo_payload.size()) || !fits_category(rxpdo_payload.size()) ||
+        !fits_category(dc_payload.size())) {
+        return fail("an SII category exceeds its 16-bit word-size field");
     }
 
     // 2. Build 128-byte (64-word) Fixed SII Header
@@ -239,7 +297,10 @@ std::vector<uint8_t> SiiCompiler::compile(const esi::EsiDevice& device,
             spayload.push_back(static_cast<uint8_t>(len));
             spayload.insert(spayload.end(), s.begin(), s.begin() + static_cast<std::ptrdiff_t>(len));
         }
-        append_category(img, kCatStrings, spayload);
+        if (!fits_category(spayload.size())) {
+            return fail("STRINGS category exceeds its 16-bit word-size field");
+        }
+        if (!append_category(img, kCatStrings, spayload)) return fail("STRINGS category exceeds SII limits");
     }
 
     // Category 30: GENERAL (32 bytes)
@@ -260,11 +321,12 @@ std::vector<uint8_t> SiiCompiler::compile(const esi::EsiDevice& device,
         gen[5] = coe_det;
         gen[6] = device.mailbox.foe ? 0x01U : 0x00U;  // FoE details
         gen[7] = device.mailbox.eoe ? 0x01U : 0x00U;  // EoE details
-        // Byte 11: Flags (bit 0 = SafeOp, bit 1 = notLRW=0, bit 2 = MboxDataLinkLayer)
-        gen[11] = static_cast<uint8_t>(0x01U | (device.mailbox.data_link_layer ? 0x04U : 0x00U));
+        // Byte 11 flags: bit 1 = notLRW, bit 2 = MboxDataLinkLayer.  The
+        // official LXM18ME SII has EnableSafeOp=0, so do not claim SafeOp here.
+        gen[11] = static_cast<uint8_t>(device.mailbox.data_link_layer ? 0x04U : 0x00U);
         // Bytes 16..17 (ETG.1000.6 Table 20): Physical Layer Port types
         proto::write_u16_le(gen.data() + 16, encode_physical_ports(device.physics));
-        append_category(img, kCatGeneral, gen);
+        if (!append_category(img, kCatGeneral, gen)) return fail("GENERAL category exceeds SII limits");
     }
 
     // Category 40: FMMU
@@ -273,7 +335,7 @@ std::vector<uint8_t> SiiCompiler::compile(const esi::EsiDevice& device,
         for (const auto& f : device.fmmus) {
             fp.push_back(static_cast<uint8_t>(f.type));
         }
-        append_category(img, kCatFmmu, fp);
+        if (!append_category(img, kCatFmmu, fp)) return fail("FMMU category exceeds SII limits");
     }
 
     // Category 41: SyncM (8 bytes each)
@@ -290,42 +352,53 @@ std::vector<uint8_t> SiiCompiler::compile(const esi::EsiDevice& device,
             smp[off + 6] = sm.enable;
             smp[off + 7] = static_cast<uint8_t>(sm.type);
         }
-        append_category(img, kCatSyncM, smp);
+        if (!append_category(img, kCatSyncM, smp)) return fail("SyncM category exceeds SII limits");
     }
 
     // Category 50: TXPDO & Category 51: RXPDO
-    append_category(img, kCatTxPdo, txpdo_payload);
-    append_category(img, kCatRxPdo, rxpdo_payload);
+    if (!append_category(img, kCatTxPdo, txpdo_payload)) return fail("TXPDO category exceeds SII limits");
+    if (!append_category(img, kCatRxPdo, rxpdo_payload)) return fail("RXPDO category exceeds SII limits");
 
     // Category 60: DC (24 bytes per OpMode)
-    append_category(img, kCatDc, dc_payload);
+    if (!append_category(img, kCatDc, dc_payload)) return fail("DC category exceeds SII limits");
 
     // End of categories marker (0xFFFF)
     img.push_back(0xFFU);
     img.push_back(0xFFU);
 
     // 4. Pad EEPROM image to required byte size (multiple of 128 bytes / 1 Kbit)
-    uint32_t target_bytes = std::max<uint32_t>({opts.min_eeprom_bytes, device.eeprom_byte_size, static_cast<uint32_t>(img.size())});
-    target_bytes = ((target_bytes + 127U) / 128U) * 128U;
+    const uint64_t max_requested = std::max({static_cast<uint64_t>(opts.min_eeprom_bytes),
+                                             static_cast<uint64_t>(device.eeprom_byte_size),
+                                             static_cast<uint64_t>(img.size())});
+    const uint64_t target64 = ((max_requested + 127ULL) / 128ULL) * 128ULL;
+    if (target64 > kMaxEepromBytes) {
+        return fail("compiled SII image exceeds 64 KiB SII limit");
+    }
+    const uint32_t target_bytes = static_cast<uint32_t>(target64);
     img.resize(target_bytes, 0xFFU);
 
-    // Word 0x003E: Size of EEPROM in Kbit - 1
-    const uint16_t size_kbit = static_cast<uint16_t>((target_bytes * 8U) / 1024U);
-    proto::write_u16_le(img.data() + 0x7C, (size_kbit > 0) ? static_cast<uint16_t>(size_kbit - 1U) : 0U);
+    // Word 0x003E: Size of EEPROM in Kbit - 1 (128-byte blocks)
+    const uint32_t size_kbit = target_bytes / 128U;
+    proto::write_u16_le(img.data() + 0x7C,
+                        static_cast<uint16_t>(size_kbit > 0U ? size_kbit - 1U : 0U));
 
-    return img;
+    result.ok = true;
+    result.error.clear();
+    result.image = std::move(img);
+    return result;
 }
 
 SiiSummary SiiCompiler::parse(std::span<const uint8_t> image) {
     SiiSummary out;
     if (image.size() < 128U) {
+        out.error = "SII image is shorter than the 128-byte fixed header";
         return out;
     }
 
     out.station_alias = proto::read_u16_le(image.data() + 8);
     out.stored_crc = image[14];
     out.computed_crc = compute_sii_crc8(image.subspan(0, 14));
-    out.crc_ok = (out.stored_crc == out.computed_crc);
+    out.crc_ok = (out.stored_crc == out.computed_crc) && (image[15] == 0U);
 
     out.vendor_id = proto::read_u32_le(image.data() + 16);
     out.product_code = proto::read_u32_le(image.data() + 20);
@@ -337,100 +410,211 @@ SiiSummary SiiCompiler::parse(std::span<const uint8_t> image) {
     out.tx_mbox_offset = proto::read_u16_le(image.data() + 0x34);
     out.tx_mbox_size = proto::read_u16_le(image.data() + 0x36);
     out.mbox_protocols = proto::read_u16_le(image.data() + 0x38);
-    out.eeprom_size_kbit = static_cast<uint16_t>(proto::read_u16_le(image.data() + 0x7C) + 1U);
+    out.eeprom_size_kbit = static_cast<uint32_t>(proto::read_u16_le(image.data() + 0x7C)) + 1U;
 
-    auto get_str = [&](uint8_t idx) -> std::string {
-        if (idx == 0 || idx > out.strings.size()) return {};
-        return out.strings[idx - 1];
+    struct Category {
+        uint16_t type;
+        std::span<const uint8_t> payload;
+    };
+    std::vector<Category> categories;
+    auto malformed = [&out](std::string message) {
+        out.error = std::move(message);
+        out.structure_ok = false;
+        out.valid = false;
+        return out;
+    };
+
+    std::size_t pos = 128U;
+    bool found_end = false;
+    while (pos < image.size()) {
+        if (pos + 2U > image.size()) {
+            return malformed("truncated SII category header");
+        }
+        const uint16_t raw_type = proto::read_u16_le(image.data() + pos);
+        if (raw_type == kCatEnd) {
+            found_end = true;
+            pos += 2U;
+            break;
+        }
+        if (pos + 4U > image.size()) {
+            return malformed("truncated SII category length");
+        }
+        const uint16_t word_size = proto::read_u16_le(image.data() + pos + 2U);
+        const std::size_t byte_size = static_cast<std::size_t>(word_size) * 2U;
+        if (pos + 4U + byte_size > image.size()) {
+            return malformed("SII category extends past the supplied image");
+        }
+        categories.push_back(Category{
+            static_cast<uint16_t>(raw_type & 0x7FFFU),
+            image.subspan(pos + 4U, byte_size)
+        });
+        pos += 4U + byte_size;
+    }
+    if (!found_end) {
+        return malformed("missing 0xFFFF end-of-categories marker");
+    }
+    for (std::size_t i = pos; i < image.size(); ++i) {
+        if (image[i] != 0xFFU) {
+            return malformed("non-0xFF data after the SII end marker");
+        }
+    }
+
+    bool have_strings = false;
+    bool have_general = false;
+    for (const auto& cat : categories) {
+        if (cat.type == kCatStrings) {
+            if (have_strings) return malformed("duplicate STRINGS category");
+            have_strings = true;
+        }
+        if (cat.type == kCatGeneral) {
+            if (have_general) return malformed("duplicate GENERAL category");
+            have_general = true;
+        }
+    }
+    if (!have_strings || !have_general) {
+        return malformed("SII image is missing required STRINGS or GENERAL category");
+    }
+
+    // First pass: strings must be available before names in the other categories resolve.
+    for (const auto& cat : categories) {
+        if (cat.type != kCatStrings || cat.payload.empty()) continue;
+        const uint8_t count = cat.payload[0];
+        std::size_t sp = 1U;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (sp >= cat.payload.size()) {
+                return malformed("STRINGS category ends before its declared string count");
+            }
+            const uint8_t len = cat.payload[sp++];
+            if (sp + len > cat.payload.size()) {
+                return malformed("STRINGS category contains a truncated string");
+            }
+            out.strings.emplace_back(
+                reinterpret_cast<const char*>(cat.payload.data() + sp), len);
+            sp += len;
+        }
+        for (; sp < cat.payload.size(); ++sp) {
+            if (cat.payload[sp] != 0xFFU) {
+                return malformed("unexpected bytes after the STRINGS payload");
+            }
+        }
+    }
+
+    auto get_str = [&out](uint8_t idx) -> std::string {
+        if (idx == 0U || idx > out.strings.size()) return {};
+        return out.strings[idx - 1U];
     };
 
     uint8_t pending_name_idx = 0;
-
-    // First pass: collect STRINGS category so names resolve regardless of order
-    std::size_t pos = 128U;
-    while (pos + 2U <= image.size()) {
-        const uint16_t raw_cat_type = proto::read_u16_le(image.data() + pos);
-        if (raw_cat_type == kCatEnd) break;
-        const uint16_t cat_type = static_cast<uint16_t>(raw_cat_type & 0x7FFFU);
-        if (pos + 4U > image.size()) break;
-        const uint16_t word_size = proto::read_u16_le(image.data() + pos + 2);
-        const std::size_t byte_size = static_cast<std::size_t>(word_size) * 2U;
-        if (pos + 4U + byte_size > image.size()) break;
-        const auto payload = image.subspan(pos + 4U, byte_size);
-
-        if (cat_type == kCatStrings && !payload.empty()) {
-            const uint8_t count = payload[0];
-            std::size_t sp = 1;
-            for (uint8_t i = 0; i < count && sp < payload.size(); ++i) {
-                const uint8_t slen = payload[sp++];
-                if (sp + slen > payload.size()) break;
-                out.strings.emplace_back(reinterpret_cast<const char*>(payload.data() + sp), slen);
-                sp += slen;
+    for (const auto& cat : categories) {
+        if (cat.type == kCatGeneral) {
+            if (cat.payload.size() != 32U) {
+                return malformed("GENERAL category must be exactly 32 bytes");
             }
-        }
-        pos += 4U + byte_size;
-    }
-
-    // Second pass: parse remaining categories
-    pos = 128U;
-    while (pos + 2U <= image.size()) {
-        const uint16_t raw_cat_type = proto::read_u16_le(image.data() + pos);
-        if (raw_cat_type == kCatEnd) {
-            out.valid = true;
-            break;
-        }
-        const uint16_t cat_type = static_cast<uint16_t>(raw_cat_type & 0x7FFFU);
-        if (pos + 4U > image.size()) break;
-        const uint16_t word_size = proto::read_u16_le(image.data() + pos + 2);
-        const std::size_t byte_size = static_cast<std::size_t>(word_size) * 2U;
-        if (pos + 4U + byte_size > image.size()) break;
-        const auto payload = image.subspan(pos + 4U, byte_size);
-
-        if (cat_type == kCatGeneral && payload.size() >= 6U) {
-            pending_name_idx = payload[3];
-            out.coe_details = payload[5];
-        } else if (cat_type == kCatFmmu) {
-            for (uint8_t b : payload) {
-                if (b != 0) out.fmmus.push_back(b);
+            pending_name_idx = cat.payload[3];
+            out.coe_details = cat.payload[5];
+        } else if (cat.type == kCatFmmu) {
+            for (uint8_t b : cat.payload) {
+                if (b != 0U && b != 0xFFU) out.fmmus.push_back(b);
             }
-        } else if (cat_type == kCatSyncM) {
-            for (std::size_t off = 0; off + 8U <= payload.size(); off += 8U) {
+        } else if (cat.type == kCatSyncM) {
+            if ((cat.payload.size() % 8U) != 0U) {
+                return malformed("SyncM category size is not a multiple of 8 bytes");
+            }
+            for (std::size_t off = 0; off < cat.payload.size(); off += 8U) {
                 esi::EsiSyncManager sm;
-                sm.start_address = proto::read_u16_le(payload.data() + off + 0);
-                sm.default_size = proto::read_u16_le(payload.data() + off + 2);
-                sm.control_byte = payload[off + 4];
-                sm.enable = payload[off + 6];
-                sm.type = static_cast<esi::SyncManagerType>(payload[off + 7]);
+                sm.start_address = proto::read_u16_le(cat.payload.data() + off + 0U);
+                sm.default_size = proto::read_u16_le(cat.payload.data() + off + 2U);
+                sm.control_byte = cat.payload[off + 4U];
+                sm.enable = cat.payload[off + 6U];
+                sm.type = static_cast<esi::SyncManagerType>(cat.payload[off + 7U]);
+                if (cat.payload[off + 7U] > 4U) {
+                    return malformed("SyncM category contains an invalid SyncManager type");
+                }
                 out.sync_managers.push_back(sm);
             }
-        } else if (cat_type == kCatTxPdo || cat_type == kCatRxPdo) {
-            auto& target = (cat_type == kCatTxPdo) ? out.tx_pdos : out.rx_pdos;
+        } else if (cat.type == kCatTxPdo || cat.type == kCatRxPdo) {
+            auto& target = (cat.type == kCatTxPdo) ? out.tx_pdos : out.rx_pdos;
             std::size_t off = 0;
-            while (off + 8U <= payload.size()) {
+            while (off < cat.payload.size()) {
+                if (off + 8U > cat.payload.size()) {
+                    return malformed("truncated PDO mapping header");
+                }
                 SiiParsedPdo pdo;
-                pdo.index = proto::read_u16_le(payload.data() + off + 0);
-                const uint8_t nentries = payload[off + 2];
-                pdo.sync_manager = payload[off + 3];
-                pdo.name = get_str(payload[off + 5]);
+                pdo.index = proto::read_u16_le(cat.payload.data() + off + 0U);
+                const uint8_t nentries = cat.payload[off + 2U];
+                pdo.sync_manager = cat.payload[off + 3U];
+                const uint8_t pdo_name_idx = cat.payload[off + 5U];
+                if (pdo_name_idx != 0U && pdo_name_idx > out.strings.size()) {
+                    return malformed("PDO name string index is out of range");
+                }
+                pdo.name = get_str(pdo_name_idx);
                 off += 8U;
-                for (uint8_t e = 0; e < nentries && off + 8U <= payload.size(); ++e) {
+                for (std::size_t e = 0; e < nentries; ++e) {
+                    if (off + 8U > cat.payload.size()) {
+                        return malformed("PDO mapping entry count exceeds category payload");
+                    }
                     SiiParsedPdo::Entry ent;
-                    ent.index = proto::read_u16_le(payload.data() + off + 0);
-                    ent.sub_index = payload[off + 2];
-                    ent.name = get_str(payload[off + 3]);
-                    ent.data_type = payload[off + 4];
-                    ent.bit_len = payload[off + 5];
+                    ent.index = proto::read_u16_le(cat.payload.data() + off + 0U);
+                    ent.sub_index = cat.payload[off + 2U];
+                    const uint8_t entry_name_idx = cat.payload[off + 3U];
+                    if (entry_name_idx != 0U && entry_name_idx > out.strings.size()) {
+                        return malformed("PDO entry name string index is out of range");
+                    }
+                    ent.name = get_str(entry_name_idx);
+                    ent.data_type = cat.payload[off + 4U];
+                    ent.bit_len = cat.payload[off + 5U];
+                    if (ent.bit_len == 0U) return malformed("PDO mapping entry has zero bit length");
                     pdo.entries.push_back(std::move(ent));
                     off += 8U;
                 }
                 target.push_back(std::move(pdo));
             }
+        } else if (cat.type == kCatDc) {
+            if ((cat.payload.size() % 24U) != 0U) {
+                return malformed("DC category size is not a multiple of 24 bytes");
+            }
         }
-
-        pos += 4U + byte_size;
     }
 
+    const auto validate_pdo_summary = [&out, &malformed](
+                                          const std::vector<SiiParsedPdo>& pdos,
+                                          bool rx) -> SiiSummary {
+        std::set<uint16_t> seen_indices;
+        for (const auto& pdo : pdos) {
+            if (!seen_indices.insert(pdo.index).second) {
+                return malformed("duplicate PDO index in SII categories");
+            }
+            if (pdo.sync_manager != 0xFFU) {
+                if (pdo.sync_manager >= out.sync_managers.size()) {
+                    return malformed("PDO references a non-existent SyncManager");
+                }
+                const auto& sm = out.sync_managers[pdo.sync_manager];
+                if (rx && sm.type != esi::SyncManagerType::Outputs) {
+                    return malformed("RxPDO references a non-Output SyncManager");
+                }
+                if (!rx && sm.type != esi::SyncManagerType::Inputs) {
+                    return malformed("TxPDO references a non-Input SyncManager");
+                }
+                std::size_t bits = 0U;
+                for (const auto& ent : pdo.entries) bits += ent.bit_len;
+                if (bits > static_cast<std::size_t>(sm.default_size) * 8U) {
+                    return malformed("PDO mapping exceeds its SyncManager capacity");
+                }
+            }
+        }
+        return out;
+    };
+    out.structure_ok = true;
+    SiiSummary checked = validate_pdo_summary(out.rx_pdos, true);
+    if (!checked.structure_ok) return checked;
+    checked = validate_pdo_summary(out.tx_pdos, false);
+    if (!checked.structure_ok) return checked;
+
     out.device_name = get_str(pending_name_idx);
+    out.valid = out.crc_ok;
+    if (!out.crc_ok) {
+        out.error = "SII CRC-8 mismatch or non-zero checksum high byte";
+    }
     return out;
 }
 
