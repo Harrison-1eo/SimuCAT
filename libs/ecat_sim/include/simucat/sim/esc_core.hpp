@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -84,6 +85,7 @@ struct DcState {
     uint64_t next_sync0_time_ns = 0;
     uint64_t sync0_count = 0;
     bool sync0_armed = false;
+    bool sync0_start_programmed = false;
 
     [[nodiscard]] uint64_t system_time_ns() const noexcept {
         // ET1100 64-bit SystemTime uses unsigned modulo-2^64 arithmetic (no signed-overflow UB)
@@ -125,7 +127,12 @@ public:
     [[nodiscard]] bool require_dc_sync0_for_op() const noexcept { return require_dc_sync0_for_op_; }
 
     // Optional simulated local clock drift in ppm (e.g. +20 ppm to test FRMW drift compensation).
-    void set_clock_drift_ppm(double ppm) noexcept { clock_drift_ppm_ = ppm; }
+    bool set_clock_drift_ppm(double ppm) noexcept {
+        if (!std::isfinite(ppm) || ppm < -10000.0 || ppm > 10000.0) return false;
+        clock_drift_ppm_ = ppm;
+        return true;
+    }
+    [[nodiscard]] double clock_drift_ppm() const noexcept { return clock_drift_ppm_; }
 
     // Callbacks connecting EscCore to MailboxRouter and IDeviceBehavior
     void set_mailbox_rx_callback(MailboxRxCallback cb) { on_mailbox_rx_ = std::move(cb); }
@@ -135,7 +142,16 @@ public:
     void set_process_data_rx_callback(ProcessDataRxCallback cb) { on_pd_rx_ = std::move(cb); }
 
     // Queues an outgoing mailbox frame into SM1 (sets SM1 Status Mailbox Full bit 0x08).
+    // The queue is bounded so an unresponsive master cannot exhaust memory.
     bool push_mailbox_tx(std::span<const uint8_t> frame);
+    static constexpr std::size_t kMaxMailboxTxQueue = 64U;
+    static constexpr std::size_t kMaxMailboxTxQueueBytes = 64U * 1024U;
+    [[nodiscard]] std::size_t mailbox_tx_queue_size() const noexcept { return mbx_tx_queue_.size(); }
+    [[nodiscard]] std::size_t mailbox_tx_queue_bytes() const noexcept { return mbx_tx_queued_bytes_; }
+    [[nodiscard]] bool mailbox_tx_queue_full() const noexcept {
+        return mbx_tx_queue_.size() >= kMaxMailboxTxQueue ||
+               mbx_tx_queued_bytes_ >= kMaxMailboxTxQueueBytes;
+    }
 
     // Direct access to process data buffers (SM2 = Outputs RxPDO, SM3 = Inputs TxPDO).
     [[nodiscard]] std::span<const uint8_t> sm2_rx_pdo() const noexcept;
@@ -186,9 +202,11 @@ private:
     void handle_dc_frmw_write(std::span<const uint8_t> ref_time_bytes);
     void try_load_next_tx_mailbox();
     void reset_pd_watchdog(uint64_t bus_time_ns) noexcept;
+    bool apply_sii_configuration();
 
     void advance_local_clock(uint64_t bus_time_ns) noexcept;
     [[nodiscard]] uint64_t pd_watchdog_timeout_ns() const noexcept;
+    void restart_dc_sync0_schedule() noexcept;
 
     std::array<uint8_t, kMemorySize> mem_{};
     std::vector<uint8_t> sii_image_;
@@ -207,6 +225,7 @@ private:
 
     // Mailbox TX queue for SM1
     std::deque<std::vector<uint8_t>> mbx_tx_queue_;
+    std::size_t mbx_tx_queued_bytes_ = 0U;
 
     // DC state
     DcState dc_;

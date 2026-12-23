@@ -43,8 +43,8 @@ TEST_CASE("ESC AL State Machine, error handling, alias, and SII controller") {
     // SII read via ESC 0x0502..0x050F
     auto id = master.read_sii_identity(0x1001U);
     REQUIRE(id.has_value());
-    CHECK_EQ(id->vendor_id, 0x0800005AU);
-    CHECK_EQ(id->product_code, 0x00011801U);
+    CHECK_EQ(id->vendor_id, 0x00000BC6U);
+    CHECK_EQ(id->product_code, 0x00096041U);
     CHECK_EQ(id->serial_no, 7777U);
 
     // Invalid jump INIT -> OP must fail with AL Error flag (0x10) and AL Status Code 0x0011
@@ -257,7 +257,7 @@ TEST_CASE("Security & spec regressions: high-addr FMMU, empty SM1 WKC=0, RO WKC=
 
     // 1. Reading empty SM1 mailbox must return WKC == 0 (no stale bytes)
     std::array<uint8_t, 128> mbx_buf{};
-    CHECK_EQ(*master.fprd(0x1001U, 0x1080U, mbx_buf), 0U);
+    CHECK_EQ(*master.fprd(0x1001U, 0x1400U, mbx_buf), 0U);
 
     // 2. Writing strictly read-only register 0x0000 must return WKC == 0
     std::array<uint8_t, 2> ro_wr = {0x99, 0x99};
