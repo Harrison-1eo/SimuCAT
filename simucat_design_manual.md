@@ -1,5 +1,8 @@
 # SimuCAT：开源通用 EtherCAT 虚拟总线与组态引擎工程设计手册（C++20）
 
+> [!IMPORTANT]
+> **实施状态（2026-12-23）**：本文件保留三阶段设计蓝图；Phase 1 当前实际交付范围、构建方式、已知限制和验证结果以 [README.md](README.md) 为准。Phase 2/3 内容是 roadmap，并非本版本已实现功能。实机/厂商 ESI 不包含 `6092h` feed constant 或 `60C2h`，实现以参考 fixture 和实机取证为准；模拟器只声明并实现 CSP 模式。仓库不包含或再分发厂商 ESI 文档，`devices/esi/lexium18me_reference.xml` 是项目自制的 MIT 参考 fixture。
+
 > [!NOTE]
 > **项目名称**：**SimuCAT**
 > **战略定位**：采用**三阶段演进路线**，先集中火力把**虚拟 EtherCAT 总线仿真引擎**做到极致通用与工业级完备（对标商业标杆 **acontis EC-Simulator**），再在稳固的共享内核上生长出图形化组态器（对标 **acontis EC-Engineer**），形成完整的开源商业级闭环。
@@ -11,12 +14,12 @@
 
 ## 1. 三阶段架构全景
 
-三阶段共用同一套 **100% 跨平台 C++20 核心库（`libecat_core`）**，所有协议与设备能力采用接口解耦设计，确保 Phase 1 写下的每一行代码在 Phase 2 通用化扩展和 Phase 3 组态器阶段都不推倒重来。
+三阶段共用同一套 **跨平台 C++20 核心库（`libecat_core`）**，所有协议与设备能力采用接口解耦设计，确保 Phase 1 写下的每一行代码在 Phase 2 通用化扩展和 Phase 3 组态器阶段都不推倒重来。
 
 ```mermaid
 flowchart TB
     subgraph MasterSide["真实主站层（零代码修改）"]
-        M0["macOS 本地: MiniMaster / Catch2 / SOEM(Docker)"]
+        M0["macOS 本地: MiniMaster / 自研单测 / SOEM(Docker)"]
         M1["WSL2 Ubuntu: 未修改 SOEM (veth/tap)"]
         M2["Linux / VM: 未修改 IgH (ec_generic) / CODESYS / 自研软PLC"]
     end
@@ -81,9 +84,9 @@ flowchart TB
 
 | 验证层级 | 运行环境 | 验证手段与裁判 | 覆盖目标 |
 | :--- | :--- | :--- | :--- |
-| **L1：协议与确定性单元测试** | **macOS 原生（秒级编译）** | `Catch2` + `InMemoryTransport` + `VirtualStepClock` + 内置 `MiniMaster` + ASan/UBSan | 帧编解码、WKC、4 端口转发、SII CRC、FMMU 位映射、CoE/FoE/EoE/SoE、DC SYNC0、MDP 展开、CiA 402 物理动力学 |
+| **L1：协议与确定性单元测试** | **macOS 原生（秒级编译）** | 自研单测框架 + `InMemoryTransport` + `VirtualStepClock` + 内置 `MiniMaster` + ASan/UBSan | 帧编解码、WKC、4 端口转发、SII CRC、FMMU 位映射、CoE/FoE/EoE/SoE、DC SYNC0、MDP 展开、CiA 402 物理动力学 |
 | **L2：Wireshark 官方解析器仲裁** | **macOS / WSL2 本地** | `SimuCAT` 内置 `PcapRecorder` 直接写 `.pcap`，用 **Wireshark / `tshark` 官方 `ecat` / `coe` / `foe` 解析器** 自动扫描断言零畸形包（`!_ws.malformed`） | 以 Wireshark 官方 dissector 作为“第三方权威规范裁判”，避免自说自话 |
-| **L3：真实第三方主站黑盒集成** | **macOS Docker / WSL2 / Linux VM** | 未修改的 **SOEM**（及后期 **IgH `ec_generic`**）连接 `veth`/`tap`，覆盖单伺服、3 轴 Lexium 18ME、混合 IO+伺服、多分支耦合器、热插拔与断线冗余场景 | 确保与真实主站生态 100% 兼容 |
+| **L3：真实第三方主站黑盒集成** | **macOS Docker / WSL2 / Linux VM** | 未修改的 **SOEM**（及后期 **IgH `ec_generic`**）连接 `veth`/`tap`，覆盖单伺服、3 轴 Lexium 18ME、混合 IO+伺服、多分支耦合器、热插拔与断线冗余场景 | Phase 1 验证 3 轴真实 SOEM 互操作；扩展场景属后续阶段 |
 
 ---
 
@@ -94,7 +97,7 @@ SimuCAT/
 ├── CMakeLists.txt
 ├── CMakePresets.json                  # macos-debug / macos-asan / wsl-debug / linux-release
 ├── cmake/
-│   └── Dependencies.cmake             # FetchContent: pugixml, yaml-cpp, spdlog, CLI11, cpp-httplib, nlohmann_json, Catch2
+│   └── Dependencies.cmake             # 零强制外部依赖；仅 Threads（Phase 2 再扩展）
 ├── libs/
 │   ├── ecat_proto/                    # [底座] 0x88A4 帧、WKC、ARMW/FRMW、原生 .pcap 写入器
 │   ├── ecat_esi/                      # [底座] ETG.2000 ESI + ETG.5001 MDP (<Slots>/<Modules>) 解析器
@@ -131,7 +134,7 @@ SimuCAT/
 │       ├── mixed_factory_line.yaml    # Phase 2 复杂树形分支 + 耦合器 + 多轴伺服 + 热插拔示例
 │       └── redundant_ring.yaml        # Phase 2 环网线缆冗余测试示例
 ├── tests/
-│   ├── unit/                          # Catch2 单元测试（macOS 原生秒级运行）
+│   ├── unit/                          # 自研零依赖单测（macOS/Linux 原生秒级运行）
 │   └── integration/                   # SOEM / IgH 端到端集成测试 & 64/128 从站大规模压测
 └── docker/
     ├── Dockerfile.dev                 # Ubuntu 24.04 + GCC + SOEM + tshark 一体化联调环境
@@ -164,9 +167,9 @@ Phase 1 的目标是**打穿协议纵深**，把最硬核的软件 ESC、DC SYNC
 ### 4.4 `CoeEngine` & `Cia402ServoDevice`（Lexium 18ME 23 位 CSP 靶机）
 * **CoE 引擎**：支持 SDO Expedited、Segmented、**Complete Access**（SOEM/IgH 写 `0x1600`/`0x1A00`/`0x1C12`/`0x1C13` 高频使用）与 SDO Information Service。
 * **Lexium 18ME 标杆参数**：
-  * **23 位光学编码器**（$2^{23} = 8,388,608\text{ counts/rev}$），支持电子齿轮比（`0x6091` / `0x6092`）。
-  * 完整 CiA 402 状态机（`0x6040` ↔ `0x6041`）与 CSP（Mode `8`）物理动力学：最大速度/加速度限幅、使能瞬间首拍跳变保护、跟随误差（`0x60F4`）超窗报警（`0x603F = 0x8611`）、软限位（`0x607D`）、虚拟硬限位（`0x60FD`）及 Z 轴抱闸延迟。
-  * 附带开源合成参考 ESI (`devices/esi/lexium18me_reference.xml`) 与 `lexium18me_3axis_csp.yaml`，拿到施耐德官方 ESI 后无缝替换。
+  * **23 位光学编码器**（$2^{23} = 8,388,608\text{ counts/rev}$），支持电子齿轮比（`0x6091`；实机/官方 ESI 无 `0x6092`）。
+  * CiA 402 功率状态机（`0x6040` ↔ `0x6041`）与 CSP（Mode `8`）运动学仿真：最大速度/加速度限幅、使能瞬间首拍跳变保护、跟随误差（`0x60F4`）超窗报警（`0x603F = 0x8611`）、软限位（`0x607D`）、虚拟硬限位（`0x60FD`）及 Z 轴抱闸延迟。
+  * 附带项目自制的 MIT 参考 fixture `devices/esi/lexium18me_reference.xml`（非厂商 ESI 文档）与 `lexium18me_3axis_csp.yaml`。
 
 ---
 
@@ -334,7 +337,7 @@ public:
 | 阶段 | 里程碑 | 核心交付物 | 本地无真机验收标准（DoD） |
 | :--- | :--- | :--- | :--- |
 | **Phase 1**<br>*核心引擎 &<br>3 轴 Lexium 18ME MVP* | **M1**（W1–W3）<br>*macOS 原生* | CMake 跨平台工程 + `ecat_proto` + `PcapRecorder` + `EscCore` 基础寄存器 + `InMemoryTransport` + `MiniMaster` | macOS `ctest` 全绿；`MiniMaster` 完成 3 从站扫描、分配站址、进 `OP`；生成的 `.pcap` 在 Wireshark 中零畸形包 |
-| | **M2**（W4–W6）<br>*macOS + Docker* | `ecat_esi` + `ecat_sii` + `CoeEngine`(含 Complete Access) + `FmmuEngine` + `DcEmulator`(SYNC0) + `Tap`/`VethRaw` | 加载 `lexium18me_reference.xml`；Docker 内未修改的 **SOEM `slaveinfo`** 正确识别 3 台 Lexium 18ME 与完整 PDO |
+| | **M2**（W4–W6）<br>*macOS + Docker* | `ecat_esi` + `ecat_sii` + `CoeEngine`(含 Complete Access) + `FmmuEngine` + `DcEmulator`(SYNC0) + `Tap`/`VethRaw` | 加载 `devices/esi/lexium18me_reference.xml`；Docker 内未修改的 **SOEM `slaveinfo`** 正确识别 3 台 Lexium 18ME 与完整 PDO |
 | | **M3**（W7–W9）<br>*WSL2 Ubuntu* | `Cia402ServoDevice`（23 位 CSP + 跟随误差/限位/抱闸）+ SOEM 3 轴 CSP+DC 示例主站 | WSL2 上通过 `veth`，真实 SOEM 锁定 1ms DC SYNC0，完成 3 台虚拟 Lexium 18ME 同步使能、轨迹跟踪与急停，发布 **v0.1.0** |
 | **Phase 2**<br>*通用普适化<br>虚拟总线平台* | **M4**（W10–W12）<br>*拓扑与零配置* | `EniLoader`（ENI 一键还原总线）+ `GenericReflectiveDevice` + **4 端口树形拓扑 / 热插拔 HotConnect / 双口环网冗余** | 扔进任意复杂拓扑 ENI 直接启动；验证树形分支、动态热插拔组上线/离线、以及环网单点断线后主站不宕机 |
 | | **M5**（W13–W15）<br>*全设备与全协议* | `MdpModularDevice`（ETG.5001 耦合器+刀片 IO）+ 全模式多轴 CiA402 + IO/传感器库 + **`MailboxRouter`（FoE / EoE / SoE / EMCY）** | 验证 EK1100 + 混合 DI/DO/AI + 多品牌伺服混合产线；测通 FoE 虚拟固件升级、EoE 隧道与 EMCY 报警上报 |
