@@ -127,8 +127,7 @@ TEST_CASE("Exact WKC rules across 3-slave chain for all 15 commands") {
     // NOP: WKC == 0
     {
         proto::FrameBuilder fb;
-        std::array<uint8_t, 2> d{};
-        fb.add_datagram(proto::Command::NOP, 1, 0, 0, d);
+        fb.add_datagram(proto::Command::NOP, 1, 0, 0, {});
         auto frame = fb.build();
         bus.process_frame(frame);
         auto v = proto::FrameView::parse(frame);
