@@ -15,10 +15,9 @@ slaves:
     require_dc_sync0: true
     clock_drift_ppm: 0.0
     servo:
-      encoder_counts_per_rev: 8388608
-      max_velocity_cps: 500000000
+      max_velocity_cps: 104857600
       max_acceleration_cps2: 5000000000
-      following_error_window: 2097152
+      following_error_window: 1048576
       following_error_timeout_ms: 0
       soft_limit_min: -83886080
       soft_limit_max: 83886080
@@ -34,10 +33,9 @@ slaves:
     require_dc_sync0: true
     clock_drift_ppm: 15.0
     servo:
-      encoder_counts_per_rev: 8388608
-      max_velocity_cps: 500000000
+      max_velocity_cps: 104857600
       max_acceleration_cps2: 5000000000
-      following_error_window: 2097152
+      following_error_window: 1048576
       following_error_timeout_ms: 0
       soft_limit_min: -83886080
       soft_limit_max: 83886080
@@ -53,10 +51,9 @@ slaves:
     require_dc_sync0: true
     clock_drift_ppm: -10.0
     servo:
-      encoder_counts_per_rev: 8388608
-      max_velocity_cps: 300000000
+      max_velocity_cps: 104857600
       max_acceleration_cps2: 3000000000
-      following_error_window: 2097152
+      following_error_window: 1048576
       following_error_timeout_ms: 0
       soft_limit_min: -41943040
       soft_limit_max: 41943040
