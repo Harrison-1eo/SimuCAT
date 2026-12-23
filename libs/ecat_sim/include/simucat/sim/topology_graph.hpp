@@ -57,6 +57,10 @@ private:
 // 4-Port ET1100 EtherCAT Virtual Bus Topology Graph (Phase 1 Daisy-Chain → Phase 2 Tree/HotConnect/Ring).
 class TopologyGraph {
 public:
+    // Phase-1 bound: keeps recursive forwarding depth bounded (256 is well
+    // above the 3-axis Phase-1 target and below Phase-2 stress targets).
+    static constexpr std::size_t kMaxTopologySlaves = 256U;
+
     explicit TopologyGraph(ISimClock& clock);
 
     void set_pcap_recorder(proto::PcapRecorder* recorder) noexcept { pcap_ = recorder; }
@@ -97,6 +101,9 @@ public:
     [[nodiscard]] uint64_t frames_processed() const noexcept {
         return frames_processed_.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] uint64_t pcap_write_errors() const noexcept {
+        return pcap_write_errors_.load(std::memory_order_relaxed);
+    }
 
 private:
     void forward_frame(std::size_t slave_idx,
@@ -112,6 +119,9 @@ private:
     uint32_t master_wire_delay_ns_ = 300U;
     std::vector<std::unique_ptr<SlaveNode>> slaves_;
     std::atomic<uint64_t> frames_processed_{0};
+    std::atomic<uint64_t> pcap_write_errors_{0};
+    uint64_t last_step_time_ns_ = 0;
+    bool has_step_time_ = false;
 };
 
 }  // namespace simucat::sim

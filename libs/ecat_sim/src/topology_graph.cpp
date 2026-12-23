@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <stdexcept>
 
 #include "simucat/proto/ecat_frame.hpp"
 #include "simucat/sii/sii_compiler.hpp"
@@ -20,6 +21,21 @@ void SlaveNode::wire_internal_callbacks(ISimClock& clock) {
     mailbox.register_handler(MailboxType::CoE, &coe);
     coe.set_is_preop_provider([this]() { return esc.al_state() == AlState::PreOp; });
     coe.set_mailbox_size_provider([this]() { return esc.read_sm(1).length; });
+    coe.set_tx_budget_provider([this]() {
+        const std::size_t used_slots = esc.mailbox_tx_queue_size();
+        const std::size_t used_bytes = esc.mailbox_tx_queue_bytes();
+        const std::size_t free_slots = used_slots >= EscCore::kMaxMailboxTxQueue
+                                           ? 0U
+                                           : EscCore::kMaxMailboxTxQueue - used_slots;
+        const std::size_t free_bytes = used_bytes >= EscCore::kMaxMailboxTxQueueBytes
+                                           ? 0U
+                                           : EscCore::kMaxMailboxTxQueueBytes - used_bytes;
+        return std::make_pair(free_slots, free_bytes);
+    });
+
+    // Keep PDO validation aligned with the live SyncManager lengths; refresh
+    // again at each frame so master reconfiguration is respected.
+    od.set_pdo_limits(esc.read_sm(2).length, esc.read_sm(3).length);
 
     const auto sm1 = esc.read_sm(1);
     if (sm1.length > 0U) {
@@ -31,6 +47,14 @@ void SlaveNode::wire_internal_callbacks(ISimClock& clock) {
     });
 
     esc.set_al_validator([this](AlState old_st, AlState new_st) -> uint16_t {
+        if (new_st == AlState::SafeOp || new_st == AlState::Op) {
+            // Read the live SM sizes at validation time.  A multi-datagram
+            // frame may have changed them earlier in the same frame, so the
+            // once-per-frame cache is not a valid basis for this decision.
+            od.set_pdo_limits(esc.read_sm(2).length, esc.read_sm(3).length);
+            const uint32_t map_error = od.validate_pdo_configuration();
+            if (map_error != 0U) return al_status::kInvalidOutputConfig;
+        }
         if (behavior) {
             return behavior->validate_al_transition(old_st, new_st);
         }
@@ -38,6 +62,9 @@ void SlaveNode::wire_internal_callbacks(ISimClock& clock) {
     });
 
     esc.set_al_state_change_callback([this](AlState old_st, AlState new_st) {
+        if (new_st == AlState::Init) {
+            coe.reset_sdo_session();
+        }
         if (behavior) {
             behavior->on_al_state_change(old_st, new_st);
         }
@@ -86,16 +113,28 @@ void SlaveNode::run_device_cycle(double dt_sec) {
     behavior->on_cycle_step(dt_sec, ctx);
 }
 
-TopologyGraph::TopologyGraph(ISimClock& clock) : clock_(clock) {}
+TopologyGraph::TopologyGraph(ISimClock& clock) : clock_(clock) {
+    last_step_time_ns_ = clock_.now_ns();
+    has_step_time_ = true;
+}
 
 SlaveNode& TopologyGraph::add_slave(std::string name,
                                     std::unique_ptr<IDeviceBehavior> behavior,
                                     std::optional<esi::EsiDevice> esi,
                                     std::vector<uint8_t> sii_image) {
+    if (slaves_.size() >= kMaxTopologySlaves) {
+        throw std::length_error("TopologyGraph supports at most " + std::to_string(kMaxTopologySlaves) +
+                                " slave nodes");
+    }
     const uint16_t idx = static_cast<uint16_t>(slaves_.size());
     auto node = std::make_unique<SlaveNode>(idx, std::move(name));
     node->esi = std::move(esi);
     node->behavior = std::move(behavior);
+    if (node->esi.has_value()) {
+        // Reflect the ESI dictionary even when no device behavior is attached;
+        // this keeps AL/PDO validation and SDO Info usable for test fixtures.
+        node->od.load_esi_device(*node->esi);
+    }
 
     if (sii_image.empty() && node->esi.has_value()) {
         sii_image = sii::SiiCompiler::compile(*node->esi);
@@ -166,67 +205,120 @@ void TopologyGraph::forward_frame(std::size_t slave_idx,
                                   uint64_t& time_cursor_ns,
                                   std::vector<uint8_t>& visited_port_mask,
                                   std::size_t hops_remaining) {
-    if (hops_remaining == 0U || slave_idx >= slaves_.size() || in_port >= 4U) {
-        return;
-    }
-    const uint8_t port_bit = static_cast<uint8_t>(1U << in_port);
-    if ((visited_port_mask[slave_idx] & port_bit) != 0U) {
-        return;  // Cycle guard: prevent infinite recursion on ring/looped topologies
-    }
-    visited_port_mask[slave_idx] = static_cast<uint8_t>(visited_port_mask[slave_idx] | port_bit);
-
-    auto& node = *slaves_[slave_idx];
-
-    // Latch ingress receive timestamp on BWR 0x0900
-    if (has_bwr_0900) {
-        node.esc.latch_dc_port_time(in_port, time_cursor_ns);
-    }
-
-    // ET1100 fixed hardware ring: Port 0 -> Processing Unit -> Port 3 -> Port 1 -> Port 2 -> Port 0.
-    // Starting immediately after `in_port`, traverse around the ring until returning to `in_port`.
+    // Explicit work stack instead of C++ recursion.  A legal bounded topology
+    // may still be 256 nodes deep, which overflows small embedded/worker
+    // stacks; frame delivery must not depend on the caller's stack size.
     static constexpr std::array<uint8_t, 4> kPortRing = {0U, 3U, 1U, 2U};
-    std::size_t start_idx = 0;
-    for (std::size_t i = 0; i < 4U; ++i) {
-        if (kPortRing[i] == in_port) {
-            start_idx = i;
-            break;
-        }
-    }
+    struct Frame {
+        std::size_t slave = 0;
+        uint8_t in_port = 0;
+        uint8_t start_idx = 0;
+        uint8_t next_step = 1;
+        std::size_t hops = 0;
+        bool has_parent_after = false;
+        std::size_t parent_slave = 0;
+        uint8_t parent_port = 0;
+        uint8_t parent_in_port = 0;
+        uint32_t return_delay_ns = 0;
+    };
 
-    auto run_processing_unit = [&]() {
-        // Guard PU execution with bit 4 of visited_port_mask so each slave processes a frame once
-        if ((visited_port_mask[slave_idx] & 0x10U) != 0U) return;
-        visited_port_mask[slave_idx] = static_cast<uint8_t>(visited_port_mask[slave_idx] | 0x10U);
+    auto run_processing_unit = [&](std::size_t idx) {
+        if ((visited_port_mask[idx] & 0x10U) != 0U) return;
+        visited_port_mask[idx] = static_cast<uint8_t>(visited_port_mask[idx] | 0x10U);
+        auto& node = *slaves_[idx];
         view.for_each_datagram([&](proto::DatagramView& dg) {
             node.esc.process_datagram(dg, time_cursor_ns);
         });
     };
 
-    if (in_port == 0U) {
-        run_processing_unit();
-    }
+    std::vector<Frame> stack;
+    stack.reserve(std::min<std::size_t>(slaves_.size() * 4U + 4U, 1024U));
 
-    for (std::size_t step = 1; step < 4U; ++step) {
-        const uint8_t p = kPortRing[(start_idx + step) % 4U];
-        const auto& link = node.ports[p];
-        if (link.link_up && link.target_slave >= 0) {
-            time_cursor_ns += link.wire_delay_ns;
-            forward_frame(static_cast<std::size_t>(link.target_slave),
-                          link.target_port,
-                          view,
-                          has_bwr_0900,
-                          time_cursor_ns,
-                          visited_port_mask,
-                          hops_remaining - 1U);
-            time_cursor_ns += link.wire_delay_ns;
+    const auto enter_frame = [&](std::size_t idx, uint8_t port, std::size_t hops,
+                                 bool has_parent, std::size_t parent_slave,
+                                 uint8_t parent_port, uint8_t parent_in_port,
+                                 uint32_t return_delay_ns) -> bool {
+        if (hops == 0U || idx >= slaves_.size() || port >= 4U) return false;
+        const uint8_t port_bit = static_cast<uint8_t>(1U << port);
+        if ((visited_port_mask[idx] & port_bit) != 0U) return false;
+        visited_port_mask[idx] = static_cast<uint8_t>(visited_port_mask[idx] | port_bit);
 
-            if (has_bwr_0900) {
-                node.esc.latch_dc_port_time(p, time_cursor_ns);
+        auto& node = *slaves_[idx];
+        if (has_bwr_0900) node.esc.latch_dc_port_time(port, time_cursor_ns);
+
+        uint8_t start_idx = 0;
+        for (std::size_t i = 0; i < 4U; ++i) {
+            if (kPortRing[i] == port) {
+                start_idx = static_cast<uint8_t>(i);
+                break;
             }
         }
-        // After traversing Port 0 (if ingress was NOT Port 0), frame passes through Processing Unit
-        if (p == 0U && in_port != 0U) {
-            run_processing_unit();
+        // Port 0 enters directly into the processing unit.
+        if (port == 0U) run_processing_unit(idx);
+
+        Frame frame;
+        frame.slave = idx;
+        frame.in_port = port;
+        frame.start_idx = start_idx;
+        frame.hops = hops;
+        frame.has_parent_after = has_parent;
+        frame.parent_slave = parent_slave;
+        frame.parent_port = parent_port;
+        frame.parent_in_port = parent_in_port;
+        frame.return_delay_ns = return_delay_ns;
+        stack.push_back(frame);
+        return true;
+    };
+
+    if (!enter_frame(slave_idx, in_port, hops_remaining, false, 0, 0, 0, 0)) return;
+
+    while (!stack.empty()) {
+        Frame& frame = stack.back();
+        if (frame.next_step >= 4U) {
+            const Frame done = frame;
+            stack.pop_back();
+            if (done.has_parent_after) {
+                time_cursor_ns += done.return_delay_ns;
+                if (has_bwr_0900) {
+                    slaves_[done.parent_slave]->esc.latch_dc_port_time(
+                        done.parent_port, time_cursor_ns);
+                }
+                if (done.parent_port == 0U && done.parent_in_port != 0U) {
+                    run_processing_unit(done.parent_slave);
+                }
+            }
+            continue;
+        }
+
+        const std::size_t current_slave = frame.slave;
+        const uint8_t current_port = frame.in_port;
+        const uint8_t step = frame.next_step++;
+        const uint8_t next_port = kPortRing[
+            (static_cast<std::size_t>(frame.start_idx) + step) % 4U];
+        const PortConnection link = slaves_[current_slave]->ports[next_port];
+        const std::size_t child_hops = frame.hops - 1U;
+        const bool linked = link.link_up && link.target_slave >= 0;
+
+        bool descended = false;
+        if (linked) {
+            time_cursor_ns += link.wire_delay_ns;
+            descended = enter_frame(static_cast<std::size_t>(link.target_slave),
+                                    link.target_port, child_hops, true,
+                                    current_slave, next_port, current_port,
+                                    link.wire_delay_ns);
+        }
+        if (!descended) {
+            // The recursion would return immediately from the guard; the
+            // caller still performs its return-delay/timestamp work.
+            if (linked) {
+                time_cursor_ns += link.wire_delay_ns;
+                if (has_bwr_0900) {
+                    slaves_[current_slave]->esc.latch_dc_port_time(next_port, time_cursor_ns);
+                }
+            }
+            if (next_port == 0U && current_port != 0U) {
+                run_processing_unit(current_slave);
+            }
         }
     }
 }
@@ -236,10 +328,13 @@ bool TopologyGraph::process_frame(std::span<uint8_t> eth_frame) {
     if (!view.has_value()) {
         return false;
     }
+    for (auto& s : slaves_) {
+        s->od.set_pdo_limits(s->esc.read_sm(2).length, s->esc.read_sm(3).length);
+    }
 
     const uint64_t t_start = clock_.now_ns();
-    if (pcap_ && pcap_->is_open()) {
-        pcap_->write_packet(t_start, eth_frame);
+    if (pcap_ && pcap_->is_open() && !pcap_->write_packet(t_start, eth_frame)) {
+        pcap_write_errors_.fetch_add(1U, std::memory_order_relaxed);
     }
 
     bool has_bwr_0900 = false;
@@ -263,15 +358,31 @@ bool TopologyGraph::process_frame(std::span<uint8_t> eth_frame) {
     }
 
     frames_processed_.fetch_add(1U, std::memory_order_relaxed);
-    if (pcap_ && pcap_->is_open()) {
-        pcap_->write_packet(time_cursor, eth_frame);
+    if (pcap_ && pcap_->is_open() && !pcap_->write_packet(time_cursor, eth_frame)) {
+        pcap_write_errors_.fetch_add(1U, std::memory_order_relaxed);
     }
     return true;
 }
 
 void TopologyGraph::step_to(uint64_t now_ns) {
+    uint64_t elapsed_ns = 0;
+    if (has_step_time_ && now_ns > last_step_time_ns_) {
+        elapsed_ns = now_ns - last_step_time_ns_;
+    }
+    last_step_time_ns_ = now_ns;
+    has_step_time_ = true;
+
     for (auto& s : slaves_) {
         s->esc.step_time(now_ns);
+        // A stopped AL state must make progress even without DC SYNC0 or new
+        // SM2 traffic (the FreeRun/SM-synchronous fallback path).  With active
+        // SYNC0 the callback above already performed this cycle.
+        if (s->behavior && s->esc.al_state() != AlState::Op &&
+            !s->esc.dc_state().sync0_active() && elapsed_ns > 0U) {
+            const double dt_sec = std::clamp(
+                static_cast<double>(elapsed_ns) * 1e-9, 1e-6, 0.1);
+            s->run_device_cycle(dt_sec);
+        }
     }
 }
 
@@ -284,7 +395,10 @@ void TopologyGraph::serve_transport(ITransport& transport, std::atomic<bool>& st
             auto frame_span = std::span<uint8_t>(rx_buf.data(), *n);
             if (proto::FrameView::is_ethercat_frame(frame_span)) {
                 if (process_frame(frame_span)) {
-                    transport.send_frame(frame_span);
+                    (void)transport.send_frame(frame_span);
+                }
+                if (pcap_write_errors_.load(std::memory_order_relaxed) != 0U) {
+                    break;  // fail fast instead of silently continuing without a capture
                 }
             }
         }

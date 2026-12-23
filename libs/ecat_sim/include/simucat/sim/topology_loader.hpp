@@ -15,6 +15,7 @@ struct TopologySlaveSpec {
     std::string name;
     std::string type = "cia402_servo";
     std::string esi_path;
+    std::string esi_device;  // optional name/type when the ESI contains multiple devices
     uint16_t station_alias = 0;
     uint32_t serial_number = 0;
     bool require_dc_sync0 = true;
