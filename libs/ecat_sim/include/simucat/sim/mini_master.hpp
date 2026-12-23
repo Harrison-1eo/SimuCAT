@@ -92,42 +92,42 @@ public:
                            uint8_t sub_index,
                            std::span<const uint8_t> data,
                            bool complete_access = false,
-                           uint16_t sm0_addr = 0x1000U,
-                           uint16_t sm0_size = 128U,
-                           uint16_t sm1_addr = 0x1080U,
-                           uint16_t sm1_size = 128U);
+                           uint16_t sm0_addr = 0U,
+                           uint16_t sm0_size = 0U,
+                           uint16_t sm1_addr = 0U,
+                           uint16_t sm1_size = 0U);
 
     SdoResult sdo_upload(uint16_t station_addr,
                          uint16_t index,
                          uint8_t sub_index,
                          bool complete_access = false,
-                         uint16_t sm0_addr = 0x1000U,
-                         uint16_t sm0_size = 128U,
-                         uint16_t sm1_addr = 0x1080U,
-                         uint16_t sm1_size = 128U);
+                         uint16_t sm0_addr = 0U,
+                         uint16_t sm0_size = 0U,
+                         uint16_t sm1_addr = 0U,
+                         uint16_t sm1_size = 0U);
 
     // CoE SDO Information Service
     std::vector<uint16_t> sdo_info_od_list(uint16_t station_addr,
                                            uint16_t list_type = 1U,
-                                           uint16_t sm0_addr = 0x1000U,
-                                           uint16_t sm0_size = 128U,
-                                           uint16_t sm1_addr = 0x1080U,
-                                           uint16_t sm1_size = 128U);
+                                           uint16_t sm0_addr = 0U,
+                                           uint16_t sm0_size = 0U,
+                                           uint16_t sm1_addr = 0U,
+                                           uint16_t sm1_size = 0U);
 
     SdoObjectDesc sdo_info_obj_desc(uint16_t station_addr,
                                     uint16_t index,
-                                    uint16_t sm0_addr = 0x1000U,
-                                    uint16_t sm0_size = 128U,
-                                    uint16_t sm1_addr = 0x1080U,
-                                    uint16_t sm1_size = 128U);
+                                    uint16_t sm0_addr = 0U,
+                                    uint16_t sm0_size = 0U,
+                                    uint16_t sm1_addr = 0U,
+                                    uint16_t sm1_size = 0U);
 
     SdoEntryDesc sdo_info_entry_desc(uint16_t station_addr,
                                      uint16_t index,
                                      uint8_t sub_index,
-                                     uint16_t sm0_addr = 0x1000U,
-                                     uint16_t sm0_size = 128U,
-                                     uint16_t sm1_addr = 0x1080U,
-                                     uint16_t sm1_size = 128U);
+                                     uint16_t sm0_addr = 0U,
+                                     uint16_t sm0_size = 0U,
+                                     uint16_t sm1_addr = 0U,
+                                     uint16_t sm1_size = 0U);
 
     // Distributed Clocks full setup: BWR 0x0900 -> propagation delays -> offset alignment -> SYNC0
     bool configure_dc_chain(const std::vector<uint16_t>& station_addrs,

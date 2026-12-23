@@ -9,6 +9,23 @@
 
 namespace simucat::sim {
 
+namespace {
+bool resolve_mailbox_layout(MiniMaster& master, uint16_t station_addr,
+                            uint16_t& sm0_addr, uint16_t& sm0_size,
+                            uint16_t& sm1_addr, uint16_t& sm1_size) {
+    if (sm0_addr != 0U && sm0_size != 0U && sm1_addr != 0U && sm1_size != 0U) {
+        return true;
+    }
+    const auto id = master.read_sii_identity(station_addr);
+    if (!id.has_value()) return false;
+    if (sm0_addr == 0U) sm0_addr = id->rx_mbox_offset;
+    if (sm0_size == 0U) sm0_size = id->rx_mbox_size;
+    if (sm1_addr == 0U) sm1_addr = id->tx_mbox_offset;
+    if (sm1_size == 0U) sm1_size = id->tx_mbox_size;
+    return sm0_addr != 0U && sm0_size != 0U && sm1_addr != 0U && sm1_size != 0U;
+}
+}  // namespace
+
 MiniMaster::MiniMaster(ITransport& transport, int recv_timeout_ms)
     : transport_(transport), recv_timeout_ms_(recv_timeout_ms) {}
 
@@ -313,6 +330,9 @@ SdoResult MiniMaster::sdo_download(uint16_t station_addr,
                                    uint16_t sm1_addr,
                                    uint16_t sm1_size) {
     SdoResult res;
+    if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
+        return res;
+    }
     const bool use_expedited = (!complete_access && data.size() <= 4U);
 
     if (use_expedited) {
@@ -365,7 +385,9 @@ SdoResult MiniMaster::sdo_download(uint16_t station_addr,
     // Send remaining segments if data exceeded first frame
     std::size_t offset = first_chunk;
     uint8_t toggle = 0U;
-    const std::size_t max_seg = (sm0_size > 9U) ? static_cast<std::size_t>(sm0_size - 9U) : 7U;
+    // CiA 301/ETG.1000.6 SDO segment data is always seven bytes.  The mailbox
+    // size affects only the initial (non-segmented) chunk capacity.
+    const std::size_t max_seg = 7U;
     while (offset < data.size()) {
         const std::size_t chunk = std::min(data.size() - offset, max_seg);
         const bool is_last = (offset + chunk >= data.size());
@@ -409,6 +431,9 @@ SdoResult MiniMaster::sdo_upload(uint16_t station_addr,
                                  uint16_t sm1_addr,
                                  uint16_t sm1_size) {
     SdoResult res;
+    if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
+        return res;
+    }
     std::vector<uint8_t> coe(10U, 0U);
     proto::write_u16_le(coe.data(), 0x2000U);  // SDO Request
     coe[2] = static_cast<uint8_t>(0x40U | (complete_access ? 0x10U : 0x00U));  // CCS=2
@@ -440,13 +465,18 @@ SdoResult MiniMaster::sdo_upload(uint16_t station_addr,
 
     // Normal / Segmented Upload
     const uint32_t total_size = proto::read_u32_le(resp->data() + 6);
+    if (total_size > 65536U) {
+        res.abort_code = 0x06070012U;  // SDO abort: data type too high
+        return res;
+    }
     if (resp->size() > 10U) {
         const std::size_t avail = std::min<std::size_t>(total_size, resp->size() - 10U);
         res.data.insert(res.data.end(), resp->begin() + 10, resp->begin() + 10 + static_cast<std::ptrdiff_t>(avail));
     }
 
     uint8_t toggle = 0U;
-    while (res.data.size() < total_size) {
+    std::size_t iterations = 0U;
+    while (res.data.size() < total_size && iterations++ < 16384U) {
         std::vector<uint8_t> req(10U, 0U);
         proto::write_u16_le(req.data(), 0x2000U);
         req[2] = static_cast<uint8_t>(0x60U | (static_cast<unsigned>(toggle) << 4U));  // CCS=3
@@ -466,9 +496,11 @@ SdoResult MiniMaster::sdo_upload(uint16_t station_addr,
         const std::size_t raw_bytes = sresp->size() - 3U;
         const uint8_t n = static_cast<uint8_t>((scmd >> 1U) & 0x07U);
         const bool is_last = (scmd & 0x01U) != 0U;
-        std::size_t valid = raw_bytes;
-        if (raw_bytes <= 7U && n <= raw_bytes) valid = raw_bytes - n;
-        if (res.data.size() + valid > total_size) valid = total_size - res.data.size();
+        if (raw_bytes != 7U) return res;
+        if (!is_last && n != 0U) return res;
+        const std::size_t valid = 7U - n;
+        if (res.data.size() + valid > total_size) return res;
+        if (valid == 0U && !is_last) return res;  // no progress: never spin forever on a broken peer
         res.data.insert(res.data.end(), sresp->begin() + 3, sresp->begin() + 3 + static_cast<std::ptrdiff_t>(valid));
 
         toggle ^= 1U;
@@ -486,6 +518,9 @@ std::vector<uint16_t> MiniMaster::sdo_info_od_list(uint16_t station_addr,
                                                    uint16_t sm1_addr,
                                                    uint16_t sm1_size) {
     std::vector<uint16_t> out;
+    if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
+        return out;
+    }
     std::vector<uint8_t> req(8U, 0U);
     proto::write_u16_le(req.data(), 0x8000U);  // CoE Service = SDO Info (8)
     req[2] = 0x01U;  // Get OD List Req
@@ -496,19 +531,28 @@ std::vector<uint16_t> MiniMaster::sdo_info_od_list(uint16_t station_addr,
     }
 
     bool first = true;
-    while (true) {
+    uint16_t previous_frags_left = 0xFFFFU;
+    std::size_t total_bytes = 0U;
+    for (std::size_t fragments = 0; fragments < 1024U; ++fragments) {
         auto resp = recv_mailbox_resp(station_addr, sm1_addr, sm1_size);
         if (!resp || resp->size() < 6U) break;
         const uint8_t op = static_cast<uint8_t>((*resp)[2] & 0x7FU);
         if (op != 0x02U) break;
+        total_bytes += resp->size();
+        if (total_bytes > 1024U * 1024U) break;
         const uint16_t frags_left = proto::read_u16_le(resp->data() + 4);
+        if (!first && frags_left >= previous_frags_left) break;  // peer not making progress
+        previous_frags_left = frags_left;
+        const std::size_t before = out.size();
         std::size_t pos = first ? 8U : 6U;
         first = false;
         while (pos + 2U <= resp->size()) {
+            if (out.size() >= 65536U) return out;
             out.push_back(proto::read_u16_le(resp->data() + pos));
             pos += 2U;
         }
         if (frags_left == 0U) break;
+        if (out.size() == before) break;  // continuation declares more data but carries none
     }
     return out;
 }
@@ -520,6 +564,9 @@ SdoObjectDesc MiniMaster::sdo_info_obj_desc(uint16_t station_addr,
                                             uint16_t sm1_addr,
                                             uint16_t sm1_size) {
     SdoObjectDesc out;
+    if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
+        return out;
+    }
     std::vector<uint8_t> req(8U, 0U);
     proto::write_u16_le(req.data(), 0x8000U);
     req[2] = 0x03U;  // Get Object Description Req
@@ -551,6 +598,9 @@ SdoEntryDesc MiniMaster::sdo_info_entry_desc(uint16_t station_addr,
                                              uint16_t sm1_addr,
                                              uint16_t sm1_size) {
     SdoEntryDesc out;
+    if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
+        return out;
+    }
     std::vector<uint8_t> req(10U, 0U);
     proto::write_u16_le(req.data(), 0x8000U);
     req[2] = 0x05U;  // Get Entry Description Req
