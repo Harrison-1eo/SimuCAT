@@ -103,6 +103,9 @@ private:
     std::string local_path_;
     std::string peer_path_;
     bool has_peer_ = false;
+    bool peer_pinned_ = false;
+    uint64_t local_device_ = 0;
+    uint64_t local_inode_ = 0;
 };
 
 // EtherCAT-over-UDP transport (default port 0x88A4 = 34980).
@@ -135,6 +138,7 @@ private:
     bool has_peer_ = false;
     uint32_t peer_addr_be_ = 0;
     uint16_t peer_port_be_ = 0;
+    bool peer_pinned_ = false;
 };
 
 #ifdef __linux__
