@@ -107,23 +107,22 @@ TEST_CASE("InMemoryTransport, UnixSocketTransport, and UdpTransport loopback") {
         sim::MiniMaster master(tr);
         CHECK(master.assign_station_addresses(1, 0x1001U));
         CHECK(master.request_al_state(0x1001U, sim::AlState::PreOp));
-        CHECK(master.configure_fmmu(0x1001U, 0, sim::FmmuEntry{0, 8, 0, 7, 0x1100U, 0, 0x02U, 0x01U}));
-        CHECK(master.configure_fmmu(0x1001U, 1, sim::FmmuEntry{8, 22, 0, 7, 0x1400U, 0, 0x01U, 0x01U}));
+        CHECK(master.configure_fmmu(0x1001U, 0, sim::FmmuEntry{0, 12, 0, 7, 0x1800U, 0, 0x02U, 0x01U}));
+        CHECK(master.configure_fmmu(0x1001U, 1, sim::FmmuEntry{12, 28, 0, 7, 0x1C00U, 0, 0x01U, 0x01U}));
         CHECK(master.request_al_state(0x1001U, sim::AlState::SafeOp));
         CHECK(master.request_al_state(0x1001U, sim::AlState::Op));
 
-        std::array<uint8_t, 30> img{};
+        std::array<uint8_t, 40> img{};
         for (int cyc = 0; cyc < 15; ++cyc) {
             const uint16_t cw = (cyc == 0) ? 0x0006U : (cyc == 1) ? 0x0007U : 0x000FU;
             proto::write_u16_le(img.data(), cw);
             proto::write_i32_le(img.data() + 2, (cyc >= 3) ? 10'000 : 0);
-            img[6] = 8U;
             CHECK_EQ(*master.lrw(0U, img), 3U);
             clock.advance_ns(1'000'000ULL);
         }
         CHECK_EQ(*master.lrw(0U, img), 3U);
-        CHECK_EQ(proto::read_u16_le(img.data() + 8) & 0x006FU, 0x0027U);
-        CHECK_NEAR(proto::read_i32_le(img.data() + 10), 10'000, 100);
+        CHECK_EQ(proto::read_u16_le(img.data() + 12 + 2) & 0x006FU, 0x0027U);
+        CHECK_NEAR(proto::read_i32_le(img.data() + 12 + 4), 10'000, 100);
     }
 
     // 5. TopologyLoader rejects unknown slave types
@@ -167,21 +166,21 @@ TEST_CASE("Full Phase 1 E2E: 3-Axis Lexium 18ME YAML topology, DC SYNC0, CSP mot
     for (std::size_t i = 0; i < 3U; ++i) {
         auto id = master.read_sii_identity(addrs[i]);
         REQUIRE(id.has_value());
-        CHECK_EQ(id->vendor_id, 0x0800005AU);
-        CHECK_EQ(id->product_code, 0x00011801U);
+        CHECK_EQ(id->vendor_id, 0x00000BC6U);
+        CHECK_EQ(id->product_code, 0x00096041U);
         CHECK_EQ(id->serial_no, 180001U + static_cast<uint32_t>(i));
         CHECK(master.request_al_state(addrs[i], sim::AlState::PreOp));
     }
 
-    // 3. Configure FMMUs (3 axes x 8B RxPDO Outputs + 3 axes x 22B TxPDO Inputs = 90B image)
-    constexpr uint32_t kRxLen = 8U;
-    constexpr uint32_t kTxLen = 22U;
+    // 3. Configure FMMUs (3 axes x 12B RxPDO Outputs + 3 axes x 28B TxPDO Inputs = 120B image)
+    constexpr uint32_t kRxLen = 12U;
+    constexpr uint32_t kTxLen = 28U;
     constexpr uint32_t kTxBase = kRxLen * 3U;
     std::vector<uint8_t> image(kTxBase + kTxLen * 3U, 0U);
 
     for (std::size_t i = 0; i < 3U; ++i) {
-        sim::FmmuEntry fo{static_cast<uint32_t>(i * kRxLen), kRxLen, 0, 7, 0x1100U, 0, 0x02U, 0x01U};
-        sim::FmmuEntry fi{kTxBase + static_cast<uint32_t>(i * kTxLen), kTxLen, 0, 7, 0x1400U, 0, 0x01U, 0x01U};
+        sim::FmmuEntry fo{static_cast<uint32_t>(i * kRxLen), kRxLen, 0, 7, 0x1800U, 0, 0x02U, 0x01U};
+        sim::FmmuEntry fi{kTxBase + static_cast<uint32_t>(i * kTxLen), kTxLen, 0, 7, 0x1C00U, 0, 0x01U, 0x01U};
         CHECK(master.configure_fmmu(addrs[i], 0U, fo));
         CHECK(master.configure_fmmu(addrs[i], 1U, fi));
     }
@@ -207,14 +206,12 @@ TEST_CASE("Full Phase 1 E2E: 3-Axis Lexium 18ME YAML topology, DC SYNC0, CSP mot
         uint8_t* p = image.data() + a * kRxLen;
         proto::write_u16_le(p + 0, cw);
         proto::write_i32_le(p + 2, pos);
-        p[6] = 8U;
-        p[7] = 0U;
     };
     auto get_sw = [&](std::size_t a) -> uint16_t {
-        return proto::read_u16_le(image.data() + kTxBase + a * kTxLen);
+        return proto::read_u16_le(image.data() + kTxBase + a * kTxLen + 2);
     };
     auto get_pos = [&](std::size_t a) -> int32_t {
-        return proto::read_i32_le(image.data() + kTxBase + a * kTxLen + 2);
+        return proto::read_i32_le(image.data() + kTxBase + a * kTxLen + 4);
     };
 
     // 6. Advance to mid-cycle before first SYNC0 (500 us phase shift) & run 100 synchronized 1ms cycles
@@ -248,7 +245,7 @@ TEST_CASE("Full Phase 1 E2E: 3-Axis Lexium 18ME YAML topology, DC SYNC0, CSP mot
     }
 
     // 7. Quick Stop all 3 axes and return cleanly to INIT
-    for (int cyc = 0; cyc < 30; ++cyc) {
+    for (int cyc = 0; cyc < 100; ++cyc) {
         for (std::size_t a = 0; a < 3U; ++a) set_cmd(a, 0x0002U, cmd[a]);
         master.cyclic_dc_lrw(addrs[0], 0U, image);
         clock.advance_ns(1'000'000ULL);
