@@ -313,10 +313,10 @@ EsiDevice parse_device_node(const XmlNode& dev_node, const EsiVendor& vendor,
     }
 
     for (const auto* rx : dev_node.children_named("RxPdo")) {
-        dev.rx_pdos.push_back(parse_pdo_node(*rx, 2));
+        dev.rx_pdos.push_back(parse_pdo_node(*rx, -1));
     }
     for (const auto* tx : dev_node.children_named("TxPdo")) {
-        dev.tx_pdos.push_back(parse_pdo_node(*tx, 3));
+        dev.tx_pdos.push_back(parse_pdo_node(*tx, -1));
     }
 
     if (const auto* mbx = dev_node.child("Mailbox")) {
@@ -588,7 +588,17 @@ std::string phase1_device_error(const EsiDevice& device) {
 
     const auto validate_pdos = [&device](const std::vector<EsiPdo>& pdos,
                                          bool rx) -> std::string {
+        const auto expected_sm_type = rx ? SyncManagerType::Outputs : SyncManagerType::Inputs;
+        std::size_t max_sm_cap_bits = 0U;
+        for (const auto& sm : device.sync_managers) {
+            if (sm.type == expected_sm_type && sm.max_size > 0U) {
+                max_sm_cap_bits = std::max<std::size_t>(
+                    max_sm_cap_bits, static_cast<std::size_t>(sm.max_size) * 8U);
+            }
+        }
         bool has_nonempty = false;
+        bool has_assigned = false;
+        std::vector<std::size_t> assigned_bits_per_sm(device.sync_managers.size(), 0U);
         for (const auto& pdo : pdos) {
             if (pdo.entries.size() > 255U) return "PDO has more than 255 entries";
             std::size_t total_bits = 0;
@@ -597,18 +607,41 @@ std::string phase1_device_error(const EsiDevice& device) {
                 total_bits += entry.bit_len;
             }
             if (!pdo.entries.empty()) has_nonempty = true;
+            if (pdo.sm == -1) {
+                // Unassigned optional PDO (SII Sm = 0xFF): validate against
+                // explicit SM MaxSize when declared, otherwise EtherCAT frame MTU.
+                const std::size_t opt_limit =
+                    (max_sm_cap_bits > 0U) ? max_sm_cap_bits : (1486U * 8U);
+                if (total_bits > opt_limit) {
+                    return std::string(rx ? "RxPDO" : "TxPDO") +
+                           " mapping exceeds its SyncManager capacity";
+                }
+                continue;
+            }
             if (pdo.sm < 0 || static_cast<std::size_t>(pdo.sm) >= device.sync_managers.size()) {
                 return std::string(rx ? "RxPDO" : "TxPDO") + " refers to an unknown SyncManager";
             }
-            const auto& sm = device.sync_managers[static_cast<std::size_t>(pdo.sm)];
-            const std::size_t capacity_bits = static_cast<std::size_t>(sm.default_size) * 8U;
-            if (total_bits > capacity_bits) {
+            const auto sm_idx = static_cast<std::size_t>(pdo.sm);
+            const auto& sm = device.sync_managers[sm_idx];
+            if (sm.type != expected_sm_type) {
+                return std::string(rx ? "RxPDO" : "TxPDO") +
+                       " refers to a SyncManager with incompatible direction";
+            }
+            has_assigned = true;
+            assigned_bits_per_sm[sm_idx] += total_bits;
+            const std::size_t capacity_bits =
+                static_cast<std::size_t>(sm.default_size > 0U ? sm.default_size : sm.max_size) * 8U;
+            if (total_bits > capacity_bits || assigned_bits_per_sm[sm_idx] > capacity_bits) {
                 return std::string(rx ? "RxPDO" : "TxPDO") +
                        " mapping exceeds its SyncManager capacity";
             }
         }
         if (!has_nonempty) {
             return std::string(rx ? "RxPDO" : "TxPDO") + " list has no non-empty mapping";
+        }
+        if (!has_assigned) {
+            return std::string(rx ? "RxPDO" : "TxPDO") +
+                   " list has no SyncManager-assigned default mapping";
         }
         return {};
     };

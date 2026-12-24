@@ -50,7 +50,7 @@ expect_status 1 "$BIN" demo-lexium3 --topology "$ROOT/devices/topologies/lexium1
 [ "$(cat "$TMP/victim.pcap")" = "OLD-CAPTURE" ] || fail "no-force overwrote capture"
 expect_status 0 "$BIN" demo-lexium3 --topology "$ROOT/devices/topologies/lexium18me_3axis_csp.yaml" \
     --pcap "$TMP/victim.pcap" --force --cycles 50
-[ "$(stat -c '%s' "$TMP/victim.pcap")" -gt 24 ] || fail "forced capture missing"
+[ "$(wc -c < "$TMP/victim.pcap" | tr -d '[:space:]')" -gt 24 ] || fail "forced capture missing"
 python3 "$ROOT/tests/integration/verify_pcap.py" "$TMP/victim.pcap" \
     --expected-lrw-wkc 9 --expected-frmw-wkc 3 --min-lrw 40 --min-coe 1 >/dev/null \
     || fail "updated structural PCAP auditor rejected real demo capture"

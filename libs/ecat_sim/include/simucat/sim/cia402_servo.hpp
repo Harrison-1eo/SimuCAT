@@ -117,7 +117,6 @@ private:
     uint16_t error_code_ = 0;
     int8_t mode_display_ = 8;  // CSP
     int16_t quick_stop_option_ = 2;
-    uint32_t feed_shaft_revs_ = 1U;
 
     double pos_counts_ = 0.0;
     double vel_cps_ = 0.0;

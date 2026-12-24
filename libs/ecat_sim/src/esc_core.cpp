@@ -175,7 +175,8 @@ bool is_valid_esm_transition(AlState from, AlState to) noexcept {
         case AlState::SafeOp:
             return to == AlState::PreOp || to == AlState::Op;
         case AlState::Op:
-            return to == AlState::SafeOp;
+            // ETG.1000.6 Table 17: OP -> SAFEOP (OS), OP -> PREOP (OP), OP -> INIT (OI)
+            return to == AlState::SafeOp || to == AlState::PreOp;
     }
     return false;
 }
@@ -706,6 +707,10 @@ void EscCore::handle_al_control_write(uint16_t req) {
         mbx_tx_queued_bytes_ = 0U;
         mem_[0x0808 + 5] = static_cast<uint8_t>(mem_[0x0808 + 5] & ~0x09U);
         mem_[0x0800 + 5] = static_cast<uint8_t>(mem_[0x0800 + 5] & ~0x08U);
+        pd_rx_seen_ = false;
+        pd_wdog_expired_ = false;
+        proto::write_u16_le(&mem_[0x0440], 0x0001U);
+    } else if (al_state_ == AlState::PreOp) {
         pd_rx_seen_ = false;
         pd_wdog_expired_ = false;
         proto::write_u16_le(&mem_[0x0440], 0x0001U);

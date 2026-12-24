@@ -81,10 +81,27 @@ TEST_CASE("Parse Lexium 18ME reference ESI XML completely") {
 
     REQUIRE(dev.rx_pdos.size() == 6U);
     CHECK_EQ(dev.rx_pdos[0].index, 0x1600U);
+    CHECK_EQ(dev.rx_pdos[0].sm, -1);
     CHECK_EQ(dev.rx_pdos[0].entries.size(), 3U);
+    CHECK_EQ(dev.rx_pdos[1].index, 0x1701U);
+    CHECK_EQ(dev.rx_pdos[1].sm, 2);
+    CHECK_EQ(dev.rx_pdos[1].entries.size(), 4U);
+    CHECK_EQ(dev.rx_pdos[2].index, 0x1702U);
+    CHECK_EQ(dev.rx_pdos[2].sm, -1);
+    CHECK_EQ(dev.rx_pdos[2].entries.size(), 7U);
+    CHECK_EQ(dev.rx_pdos[4].index, 0x1704U);
+    CHECK_EQ(dev.rx_pdos[4].entries.size(), 9U);
     REQUIRE(dev.tx_pdos.size() == 5U);
     CHECK_EQ(dev.tx_pdos[0].index, 0x1A00U);
+    CHECK_EQ(dev.tx_pdos[0].sm, -1);
     CHECK_EQ(dev.tx_pdos[0].entries.size(), 7U);
+    CHECK_EQ(dev.tx_pdos[1].index, 0x1B01U);
+    CHECK_EQ(dev.tx_pdos[1].sm, 3);
+    CHECK_EQ(dev.tx_pdos[1].entries.size(), 9U);
+    CHECK_EQ(dev.tx_pdos[3].index, 0x1B03U);
+    CHECK_EQ(dev.tx_pdos[3].sm, -1);
+    CHECK_EQ(dev.tx_pdos[3].entries.size(), 10U);
+    CHECK(esi::phase1_device_error(dev).empty());
 
     CHECK(dev.mailbox.coe.enabled);
     CHECK(!dev.mailbox.coe.sdo_info);
@@ -97,7 +114,7 @@ TEST_CASE("Parse Lexium 18ME reference ESI XML completely") {
     CHECK_EQ(dev.dc_op_modes[0].assign_activate, 0x0300U);
     CHECK_EQ(dev.dc_op_modes[0].cycle_time_sync0, 0U);
     CHECK_EQ(dev.dc_op_modes[0].cycle_time_sync0_factor, 1U);
-    CHECK_EQ(dev.objects.size(), 36U);
+    CHECK_EQ(dev.objects.size(), 40U);
     CHECK_EQ(dev.data_types.size(), 1U);
 
     const auto* gear = [&]() -> const esi::EsiObject* {
@@ -143,8 +160,19 @@ TEST_CASE("SiiCompiler compiles ESI to valid SII EEPROM with CRC-8 and TLV categ
     CHECK_EQ(summary.sync_managers.size(), 4U);
     CHECK_EQ(summary.rx_pdos.size(), 6U);
     CHECK_EQ(summary.tx_pdos.size(), 5U);
+    CHECK_EQ(summary.rx_pdos[0].sync_manager, 0xFFU);
     CHECK_EQ(summary.rx_pdos[0].entries.size(), 3U);
+    CHECK_EQ(summary.rx_pdos[1].sync_manager, 2U);
+    CHECK_EQ(summary.rx_pdos[1].entries.size(), 4U);
+    CHECK_EQ(summary.tx_pdos[0].sync_manager, 0xFFU);
     CHECK_EQ(summary.tx_pdos[0].entries.size(), 7U);
+    CHECK_EQ(summary.tx_pdos[1].sync_manager, 3U);
+    CHECK_EQ(summary.tx_pdos[1].entries.size(), 9U);
+
+    // Assigned PDO exceeding SM capacity must still be rejected by phase1_device_error().
+    auto oversized_assigned = dev;
+    oversized_assigned.rx_pdos[4].sm = 2;  // 1704h is 23 bytes > SM2 DefaultSize 12
+    CHECK(!esi::phase1_device_error(oversized_assigned).empty());
 
     // Verify ETG.1000.6 Table 20 Category 30 (GENERAL) Physical Port is at payload offset 16..17 (0x0011 for "YY")
     bool found_gen = false;

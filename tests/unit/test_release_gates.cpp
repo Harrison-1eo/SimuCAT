@@ -878,6 +878,59 @@ TEST_CASE("PREOP refuses sub-24 mailbox shrink and INIT aborts segmented SDO sta
     CHECK_EQ(reply[2], 0x80U);  // SDO Abort after INIT discarded the session
 }
 
+TEST_CASE("Real-hardware probe SDO sequence (6502, 1C32/1C33, 2013:6, 203F) succeeds against SimuCAT") {
+    OneAxisRig rig;
+    auto modes = rig.master->sdo_upload(0x1001U, 0x6502U, 0U);
+    REQUIRE(modes.ok);
+    REQUIRE(modes.data.size() == 4U);
+    const uint32_t supported = proto::read_u32_le(modes.data.data());
+    CHECK_EQ(supported, 0x00000080U);
+    CHECK((supported & 0x80U) != 0U);  // Bit 7 = CSP
+
+    auto sm2_sup = rig.master->sdo_upload(0x1001U, 0x1C32U, 4U);
+    auto sm3_sup = rig.master->sdo_upload(0x1001U, 0x1C33U, 4U);
+    REQUIRE(sm2_sup.ok && sm3_sup.ok);
+    CHECK_EQ(proto::read_u16_le(sm2_sup.data.data()), 0x0004U);
+    CHECK_EQ(proto::read_u16_le(sm3_sup.data.data()), 0x0004U);
+
+    const std::array<uint8_t, 2> dc_mode{2U, 0U};
+    CHECK(rig.master->sdo_download(0x1001U, 0x1C32U, 1U, dc_mode).ok);
+    CHECK(rig.master->sdo_download(0x1001U, 0x1C33U, 1U, dc_mode).ok);
+
+    const std::array<uint8_t, 1> csp_mode{8U};
+    CHECK(rig.master->sdo_download(0x1001U, 0x6060U, 0U, csp_mode).ok);
+
+    // Vendor C13.05 (2013h:06) set to 2 for non-RT host and restored to 1 on exit.
+    const std::array<uint8_t, 2> sync2{2U, 0U};
+    const std::array<uint8_t, 2> sync1{1U, 0U};
+    CHECK(rig.master->sdo_download(0x1001U, 0x2013U, 6U, sync2).ok);
+    auto rb_sync = rig.master->sdo_upload(0x1001U, 0x2013U, 6U);
+    REQUIRE(rb_sync.ok);
+    CHECK_EQ(proto::read_u16_le(rb_sync.data.data()), 2U);
+    CHECK(rig.master->sdo_download(0x1001U, 0x2013U, 6U, sync1).ok);
+
+    auto err203f = rig.master->sdo_upload(0x1001U, 0x203FU, 0U);
+    REQUIRE(err203f.ok);
+    REQUIRE(err203f.data.size() == 2U);
+    CHECK_EQ(proto::read_u16_le(err203f.data.data()), 0U);
+
+    // Verify optional fixed PDO 1702h (19B) / 1B02h (25B) can be assigned in PREOP,
+    // SAFEOP is rejected while SM2 is still 12B, and succeeds after resizing SM2 to 19B.
+    std::vector<uint8_t> assign_1702{1U, 0U, 0x02U, 0x17U};
+    std::vector<uint8_t> assign_1b02{1U, 0U, 0x02U, 0x1BU};
+    CHECK(rig.master->sdo_download(0x1001U, 0x1C12U, 0U, assign_1702, true).ok);
+    CHECK(rig.master->sdo_download(0x1001U, 0x1C13U, 0U, assign_1b02, true).ok);
+    CHECK_EQ(rig.bus.slave(0).od.rx_pdo_byte_size(), 19U);
+    CHECK_EQ(rig.bus.slave(0).od.tx_pdo_byte_size(), 25U);
+    CHECK(!rig.master->request_al_state(0x1001U, sim::AlState::SafeOp));
+    CHECK_EQ(rig.bus.slave(0).esc.al_status_code(), sim::al_status::kInvalidOutputConfig);
+    CHECK(rig.master->request_al_state(0x1001U, sim::AlState::PreOp, true));
+    std::array<uint8_t, 2> sm2_len19{};
+    proto::write_u16_le(sm2_len19.data(), 19U);
+    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x0812U, sm2_len19), 1U);
+    CHECK(rig.master->request_al_state(0x1001U, sim::AlState::SafeOp));
+}
+
 int main() {
     return simucat::test::run_all_tests("test_release_gates");
 }

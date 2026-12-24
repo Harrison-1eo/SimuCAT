@@ -2,14 +2,16 @@
 
 Open-source EtherCAT virtual bus and configuration engine (C++20).
 
-Phase 1 is a **Linux / WSL2 3-axis Schneider Lexium 18ME CSP** virtual-bus
+Phase 1 is a **Linux / WSL2 / macOS 3-axis Schneider Lexium 18ME CSP** virtual-bus
 prototype.  The repository ships an independently authored, MIT-licensed
 reference ESI fixture at
 [`devices/esi/lexium18me_reference.xml`](devices/esi/lexium18me_reference.xml)
-(36 dictionary objects, 4 SyncManagers, 6 RxPDOs, 5 TxPDOs).  It models the
+(40 dictionary objects, 4 SyncManagers, 6 RxPDOs, 5 TxPDOs).  It models the
 same wire-level identities and PDO shapes observed on the real drive; it is
 **not** the vendor's official ESI document and the vendor document is not
-shipped in this repository.
+shipped in this repository.  Users who hold the vendor's official
+`LXM18ME_V001.xml` ESI can also load and compile it directly with `inspect-esi`
+and `sii-compile`.
 
 The reference target uses:
 
@@ -60,12 +62,16 @@ here.
     machine, user-unit position/velocity/following-error telemetry, gear-ratio
     scaling from YAML, soft/hard limits, following error window/timeout,
     first-enable jump protection and brake release/engage delays.
-    `6502h` advertises only CSP (`0x40`); only mode 8 is implemented.  Invalid
+    `6502h` advertises only CSP (`0x80`, CiA 402 bit 7); only mode 8 is
+    implemented.  Invalid
     mode requests via SDO abort or PDO fail closed through the configured
     0x6085 fault ramp.  Quick-stop and fault-reaction option **2** are the only
     option codes accepted; option 2 uses the 6085 ramp.  `6091h` gear ratio is
-    a start-up configuration and is read-only at runtime.  This is a
-    kinematic model with an acceleration-based torque proxy, not a
+    a start-up configuration and is read-only at runtime.  `1C32h`/`1C33h`
+    SyncManager sync objects, `2013h:06` (`C13.05`), and `203Fh` (`uint16`
+    manufacturer error code) are exposed so real-hardware masters such as
+    `soem_lexium3_probe.c` can drive the simulator without code changes.  This
+    is a kinematic model with an acceleration-based torque proxy, not a
     motor/inertia physics model.
   - `TopologyGraph` / `TopologyLoader`: strict, transactional 3-axis
     daisy-chain loader, 4-port forwarding graph with an iterative (stack-safe)
@@ -125,8 +131,10 @@ here.
 ## Prerequisites
 
 - CMake **≥ 3.25** (the presets use CMakePresets schema version 6), or GNU Make.
-- A C++20 compiler with `<span>`; tested with Ubuntu 24.04 GCC 13.3.
-- Python 3 and tshark for the L2 capture audit (`make check`).
+- A C++20 compiler with `<span>`; tested with Ubuntu 24.04 GCC 13.3 and macOS
+  Apple Clang.
+- Python 3 and tshark for the full L2 capture audit (`make check`); use
+  `make check-local` on macOS/offline hosts without `tshark`.
 - Optional for L3: Docker with `NET_ADMIN`/`NET_RAW`, or WSL2 with SOEM v1.4.0
   and veth.  The Dockerfile pins the SOEM commit and the base-image digest.
 
@@ -238,9 +246,10 @@ drives was used for read-only discovery and a safe SOEM probe:
   `SW=0x1637` (OperationEnabled, no error) while holding position and during a
   limited ±1000-count CSP step.  The probe restores `C13.05` to factory value 1
   on exit.
-- The real drive reports `6502h = 0x3AD` (CSP bit clear) although the vendor
-  manual documents CSP; the hardware probe therefore validates CSP explicitly
-  by selecting mode 8 rather than gating on that inconsistent field.
+- The real drive reports `6502h = 0x3AD`, which sets bit 7 (`0x80` = CSP,
+  per IEC 61800-7-201 where mode `N` maps to bit `N - 1`) along with PP/PV/TQ/
+  HM/CSV/CST while leaving bit 6 (`0x40` = IP) clear.  The Phase 1 simulator
+  reports `0x80` (CSP only).
 
 See `docs/hardware-verification.md` for the full observed values and safety
 procedure.  The probe source is

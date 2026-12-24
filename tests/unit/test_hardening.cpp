@@ -201,6 +201,28 @@ TEST_CASE("Server-driven loopback refuses wrong UDP source after peer pinning") 
     std::array<uint8_t, 20> attack{};
     CHECK(attacker.send_frame(attack));
     CHECK(!receiver.recv_frame(rx, 50).has_value());
+
+    // Oversized datagram must be rejected rather than silently truncated on both UDP and Unix sockets.
+    std::array<uint8_t, 120> big{};
+    std::array<uint8_t, 64> small_rx{};
+    CHECK(sender.send_frame(big));
+    CHECK(!receiver.recv_frame(small_rx, 100).has_value());
+
+    const auto pid_str = std::to_string(static_cast<unsigned long>(::getpid()));
+    const std::string ux_rx = "/tmp/simucat_ov_rx_" + pid_str + ".sock";
+    const std::string ux_tx = "/tmp/simucat_ov_tx_" + pid_str + ".sock";
+    sim::UnixSocketTransport u_recv;
+    sim::UnixSocketTransport u_send;
+    REQUIRE(u_recv.open(ux_rx));
+    REQUIRE(u_send.open(ux_tx, ux_rx));
+    CHECK(u_send.send_frame(big));
+    CHECK(!u_recv.recv_frame(small_rx, 100).has_value());
+    CHECK(u_send.send_frame(packet));
+    auto u_got = u_recv.recv_frame(small_rx, 100);
+    REQUIRE(u_got.has_value());
+    CHECK_EQ(*u_got, packet.size());
+    u_send.close();
+    u_recv.close();
 }
 
 

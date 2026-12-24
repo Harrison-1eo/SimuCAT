@@ -261,22 +261,41 @@ std::optional<std::size_t> UnixSocketTransport::recv_frame(std::span<uint8_t> bu
     if (fd_ < 0 || buffer.empty() || poll_fd_in(fd_, timeout_ms) <= 0) return std::nullopt;
 
     sockaddr_un src{};
-    iovec iov{};
-    iov.iov_base = buffer.data();
-    iov.iov_len = buffer.size();
     alignas(cmsghdr) char control[256]{};
     msghdr msg{};
     msg.msg_name = &src;
     msg.msg_namelen = sizeof(src);
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
     msg.msg_control = control;
     msg.msg_controllen = sizeof(control);
+#ifdef __linux__
+    iovec iov{};
+    iov.iov_base = buffer.data();
+    iov.iov_len = buffer.size();
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
     const ssize_t n = ::recvmsg(fd_, &msg, MSG_TRUNC);
     if (n <= 0 || static_cast<std::size_t>(n) > buffer.size() ||
         (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
         return std::nullopt;
     }
+#else
+    // On macOS/BSD, passing MSG_TRUNC as an input flag to recvmsg() echoes
+    // MSG_TRUNC in msg_flags even when the datagram fits.  Detect oversized
+    // datagrams portably via a 1-byte overflow sentinel iovec.
+    uint8_t overflow_sentinel = 0U;
+    iovec iov[2]{};
+    iov[0].iov_base = buffer.data();
+    iov[0].iov_len = buffer.size();
+    iov[1].iov_base = &overflow_sentinel;
+    iov[1].iov_len = 1U;
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 2;
+    const ssize_t n = ::recvmsg(fd_, &msg, 0);
+    if (n <= 0 || static_cast<std::size_t>(n) > buffer.size() ||
+        (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
+        return std::nullopt;
+    }
+#endif
 
 #ifdef SO_PASSCRED
     bool have_credentials = false;
@@ -299,8 +318,11 @@ std::optional<std::size_t> UnixSocketTransport::recv_frame(std::span<uint8_t> bu
     std::size_t path_capacity = static_cast<std::size_t>(srclen - offsetof(sockaddr_un, sun_path));
     path_capacity = std::min(path_capacity, sizeof(src.sun_path));
     const void* nul = std::memchr(src.sun_path, 0, path_capacity);
-    if (nul == nullptr) return std::nullopt;
-    const std::size_t path_len = static_cast<std::size_t>(static_cast<const char*>(nul) - src.sun_path);
+    // On Linux abstract sockets begin with a leading NUL (path_len == 0 -> rejected);
+    // on macOS/BSD msg_namelen may omit the trailing NUL terminator.
+    const std::size_t path_len = (nul != nullptr)
+        ? static_cast<std::size_t>(static_cast<const char*>(nul) - src.sun_path)
+        : path_capacity;
     if (path_len == 0U) return std::nullopt;
     std::string source_path(src.sun_path, path_len);
 
@@ -431,24 +453,49 @@ std::optional<std::size_t> UdpTransport::recv_frame(std::span<uint8_t> buffer, i
         return true;
     };
 
-    sockaddr_in src{};
-    socklen_t srclen = sizeof(src);
-    if (!strip_eth_header_) {
+    const auto recv_udp_checked = [this](uint8_t* dst, std::size_t cap,
+                                         sockaddr_in& src) -> std::optional<std::size_t> {
+#ifdef __linux__
+        socklen_t srclen = sizeof(src);
         const ssize_t n = ::recvfrom(
-            fd_, buffer.data(), buffer.size(), MSG_TRUNC,
+            fd_, dst, cap, MSG_TRUNC,
             reinterpret_cast<sockaddr*>(&src), &srclen);
-        if (n <= 0 || static_cast<std::size_t>(n) > buffer.size() || !source_allowed(src)) {
+        if (n <= 0 || static_cast<std::size_t>(n) > cap) return std::nullopt;
+        return static_cast<std::size_t>(n);
+#else
+        uint8_t overflow_sentinel = 0U;
+        iovec iov[2]{};
+        iov[0].iov_base = dst;
+        iov[0].iov_len = cap;
+        iov[1].iov_base = &overflow_sentinel;
+        iov[1].iov_len = 1U;
+        msghdr msg{};
+        msg.msg_name = &src;
+        msg.msg_namelen = sizeof(src);
+        msg.msg_iov = iov;
+        msg.msg_iovlen = 2;
+        const ssize_t n = ::recvmsg(fd_, &msg, 0);
+        if (n <= 0 || static_cast<std::size_t>(n) > cap ||
+            (msg.msg_flags & MSG_TRUNC) != 0) {
             return std::nullopt;
         }
         return static_cast<std::size_t>(n);
+#endif
+    };
+
+    sockaddr_in src{};
+    if (!strip_eth_header_) {
+        const auto n = recv_udp_checked(buffer.data(), buffer.size(), src);
+        if (!n.has_value() || !source_allowed(src)) {
+            return std::nullopt;
+        }
+        return *n;
     }
 
     if (buffer.size() <= proto::kEthHeaderSize) return std::nullopt;
-    const ssize_t n = ::recvfrom(
-        fd_, buffer.data() + proto::kEthHeaderSize, buffer.size() - proto::kEthHeaderSize, MSG_TRUNC,
-        reinterpret_cast<sockaddr*>(&src), &srclen);
-    if (n <= 0 || static_cast<std::size_t>(n) > buffer.size() - proto::kEthHeaderSize ||
-        !source_allowed(src)) {
+    const auto n = recv_udp_checked(buffer.data() + proto::kEthHeaderSize,
+                                    buffer.size() - proto::kEthHeaderSize, src);
+    if (!n.has_value() || !source_allowed(src)) {
         return std::nullopt;
     }
 
@@ -457,7 +504,7 @@ std::optional<std::size_t> UdpTransport::recv_frame(std::span<uint8_t> buffer, i
     std::memcpy(buffer.data(), proto::kBroadcastMac.data(), 6);
     std::memcpy(buffer.data() + 6, proto::kDefaultMasterMac.data(), 6);
     proto::write_u16_be(buffer.data() + 12, proto::kEtherTypeEtherCAT);
-    std::size_t total = proto::kEthHeaderSize + static_cast<std::size_t>(n);
+    std::size_t total = proto::kEthHeaderSize + *n;
     if (total < proto::kMinEthFrameSize && buffer.size() >= proto::kMinEthFrameSize) {
         std::memset(buffer.data() + total, 0, proto::kMinEthFrameSize - total);
         total = proto::kMinEthFrameSize;

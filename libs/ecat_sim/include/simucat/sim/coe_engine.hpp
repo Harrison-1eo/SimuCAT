@@ -143,7 +143,10 @@ public:
     }
 
     // Returns 0 or a standard SDO Abort Code if an active mapping is invalid.
-    [[nodiscard]] uint32_t validate_pdo_configuration() const;
+    // When check_sm_limits is true (used on PREOP->SAFEOP / SAFEOP->OP),
+    // enforces the live SM2/SM3 register lengths; PREOP SDO writes pass false
+    // so masters can assign a larger PDO (e.g. 1702h) before resizing SM2.
+    [[nodiscard]] uint32_t validate_pdo_configuration(bool check_sm_limits = true) const;
 
     [[nodiscard]] const std::vector<MappedPdoEntry>& rx_pdo_map() const noexcept { return rx_pdo_map_; }
     [[nodiscard]] const std::vector<MappedPdoEntry>& tx_pdo_map() const noexcept { return tx_pdo_map_; }

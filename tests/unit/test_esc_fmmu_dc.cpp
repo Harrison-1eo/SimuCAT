@@ -68,6 +68,11 @@ TEST_CASE("ESC AL State Machine, error handling, alias, and SII controller") {
     CHECK(master.configure_dc_chain({0x1001U}, 1'000'000U));
     CHECK(master.request_al_state(0x1001U, sim::AlState::Op));
     CHECK_EQ(*master.read_al_status(0x1001U), 0x0008U);
+
+    // ETG.1000.6 Table 17 Transition OP: direct OP -> PREOP is a valid master request
+    CHECK(master.request_al_state(0x1001U, sim::AlState::PreOp));
+    CHECK_EQ(*master.read_al_status(0x1001U), 0x0002U);
+    CHECK_EQ(*master.read_al_status_code(0x1001U), sim::al_status::kNoError);
 }
 
 TEST_CASE("Bit-level FMMU mapping across non-byte-aligned boundaries and LRW WKC") {

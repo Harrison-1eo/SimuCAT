@@ -331,7 +331,7 @@ void CoeObjectDict::rebuild_pdo_maps() {
     build_for(0x1C13U, tx_pdo_map_, tx_pdo_bytes_);
 }
 
-uint32_t CoeObjectDict::validate_pdo_configuration() const {
+uint32_t CoeObjectDict::validate_pdo_configuration(bool check_sm_limits) const {
     const auto validate_assignment = [this](uint16_t assign_index) -> uint32_t {
         const auto* assign = find_object(assign_index);
         if (!assign) return sdo_abort::kObjectNotExist;
@@ -372,9 +372,13 @@ uint32_t CoeObjectDict::validate_pdo_configuration() const {
     const uint32_t tx_assign_error = validate_assignment(0x1C13U);
     if (tx_assign_error != 0U) return tx_assign_error;
 
-    const auto validate = [this](const std::vector<MappedPdoEntry>& map, std::size_t bytes,
-                                 std::size_t limit, bool rx) -> uint32_t {
-        if (pdo_limits_set_ && bytes > limit) return sdo_abort::kGeneralParamIncompat;
+    const auto validate = [this, check_sm_limits](const std::vector<MappedPdoEntry>& map,
+                                                  std::size_t bytes,
+                                                  std::size_t limit, bool rx) -> uint32_t {
+        if (bytes > 1486U) return sdo_abort::kGeneralParamIncompat;
+        if (check_sm_limits && pdo_limits_set_ && bytes > limit) {
+            return sdo_abort::kGeneralParamIncompat;
+        }
         for (const auto& m : map) {
             // index 0 is a legal zero/padding mapping entry (nonzero length allowed).
             if (m.index == 0U) continue;
@@ -584,7 +588,7 @@ uint32_t CoeEngine::write_od_value(uint16_t index, uint8_t sub_index, bool compl
     auto finalize = [&]() -> uint32_t {
         od_.rebuild_pdo_maps();
         if (!pdo_write) return 0U;
-        const uint32_t error = od_.validate_pdo_configuration();
+        const uint32_t error = od_.validate_pdo_configuration(false);
         if (error != 0U) {
             od_ = *pdo_snapshot;
             od_.rebuild_pdo_maps();

@@ -102,12 +102,12 @@ int main(int argc, char** argv) {
             goto cleanup;
         }
         printf("[probe] slave %d vendor=0x%08X product=0x%08X rev=0x%08X "
-               "supported_modes=0x%08X (CSP bit=%s)\n",
+               "supported_modes=0x%08X (CSP bit7=%s)\n",
                i - 1, (unsigned)ec_slave[i].eep_man, (unsigned)ec_slave[i].eep_id,
                (unsigned)ec_slave[i].eep_rev, (unsigned)modes,
-               (modes & 0x40U) ? "yes" : "no (vendor data quirk; manual requires CSP)");
-        /* LXM18ME firmware/ESI reports 0x3AD (bit 6 clear) although the manual
-         * documents CSP.  Probe CSP explicitly instead of gating on this field. */
+               (modes & 0x80U) ? "yes" : "no");
+        /* IEC 61800-7-201 / CiA 402-2 6502h uses bit (mode - 1), so CSP (mode 8)
+         * is bit 7 (0x80). Real LXM18ME drives report 0x3AD (bits 0,2,3,5,7,8,9). */
     }
 
     for (int i = 1; i <= 3; ++i) {
@@ -301,9 +301,12 @@ int main(int argc, char** argv) {
                 printf(" axis%d[sw=0x%04X pos=%" PRId32 " err=0x%04X]", i - 1,
                        tx->statusword, tx->position_actual, tx->error_code);
                 if ((tx->statusword & 0x006FU) != 0x0027U || tx->error_code != 0U) healthy = 0;
-                int32_t detail = 0;
-                if (sdo_read_i32((uint16_t)i, 0x203F, 0, &detail)) {
-                    printf(" vendor203F=0x%08X", (unsigned)detail);
+                uint16_t detail16 = 0;
+                int32_t detail32 = 0;
+                if (sdo_read_u16((uint16_t)i, 0x203F, 0, &detail16)) {
+                    printf(" vendor203F=0x%04X", (unsigned)detail16);
+                } else if (sdo_read_i32((uint16_t)i, 0x203F, 0, &detail32)) {
+                    printf(" vendor203F=0x%08X", (unsigned)detail32);
                 }
             }
             printf("\n");

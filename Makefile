@@ -1,6 +1,6 @@
-# SimuCAT Zero-Dependency Offline Makefile (Linux / WSL2)
+# SimuCAT Zero-Dependency Offline Makefile (Linux / WSL2 / macOS)
 # Mirrors CMakeLists.txt targets so Phase 1 can be built and tested natively
-# without requiring CMake or internet access.  macOS is not a tested platform.
+# without requiring CMake or internet access.
 
 CXX ?= c++
 AR  ?= ar
@@ -66,7 +66,7 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_hardening \
 	$(BUILD_DIR)/test_release_gates
 
-.PHONY: all libs cli tests check check-ubsan check-asan check-release clean
+.PHONY: all libs cli tests check check-local check-ubsan check-asan check-release clean
 
 all: libs cli tests
 
@@ -103,7 +103,7 @@ $(BUILD_DIR)/test_%: tests/unit/test_%.cpp $(LIB_SIM) $(LIB_SII) $(LIB_ESI) $(LI
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< $(LIB_SIM) $(LIB_SII) $(LIB_ESI) $(LIB_PROTO) $(LDFLAGS) -o $@
 
-check: all
+check-local: all
 	@set -e; \
 	for t in $(TEST_BINS); do \
 		echo "=== Running $$t ==="; \
@@ -114,8 +114,10 @@ check: all
 	bash tests/integration/cli_contract.sh $(CLI_BIN) $(CURDIR)
 	$(CLI_BIN) demo-lexium3 --topology devices/topologies/lexium18me_3axis_csp.yaml --pcap $(BUILD_DIR)/lexium3_csp.pcap --force --cycles 60
 	python3 tests/integration/verify_pcap.py $(BUILD_DIR)/lexium3_csp.pcap --expected-lrw-wkc 9 --expected-frmw-wkc 3 --min-lrw 40 --min-coe 1
+
+check: check-local
 	@if ! command -v tshark >/dev/null 2>&1; then \
-		echo "ERROR: tshark is required for the L2 Wireshark validation; install Wireshark/tshark." >&2; \
+		echo "ERROR: tshark is required for the L2 Wireshark validation; install Wireshark/tshark (or run 'make check-local')." >&2; \
 		exit 1; \
 	fi
 	@tshark -r $(BUILD_DIR)/lexium3_csp.pcap -Y '_ws.malformed' -T fields -e frame.number > $(BUILD_DIR)/tshark_malformed.txt

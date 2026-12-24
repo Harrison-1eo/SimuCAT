@@ -87,13 +87,16 @@ The board was then returned to the original IgH service with three PREOP
 slaves.  These are bench observations on one unit, not a statistical or
 production qualification.
 
-## Vendor inconsistency and cleanup
+## Capability word (`6502h`) and cleanup
 
-The real drive reports `6502h Supported drive modes = 0x3AD` (bit 6, CSP, is
-clear), while the vendor manual says CSP is supported.  In contrast, the Phase
-1 simulator declares only the implemented CSP mode (`0x40`).  The hardware
-probe therefore validates CSP by actually selecting mode 8 rather than gating
-on that inconsistent capability word.
+The real drive reports `6502h Supported drive modes = 0x3AD`
+(`0x0200|0x0100|0x0080|0x0020|0x0008|0x0004|0x0001`).  Per IEC 61800-7-201 /
+CiA 402-2, bit `N - 1` corresponds to mode `N`, so bit 7 (`0x80`) is CSP
+(mode 8) and is properly set on the real drive (bit 6 = `0x40` is IP mode 7,
+which the Lexium 18ME does not support).  Accordingly, the Phase 1 simulator
+declares `6502h = 0x80` (CSP only).  The real drive also returns `203Fh` as a
+16-bit unsigned integer (`uint16`) rather than 32-bit, which the simulator and
+probe both match.
 
 After hardware testing, `C13.05` was restored to factory value 1.  IgH was
 started again and `ethercat slaves` / a bus rescan reported the original three

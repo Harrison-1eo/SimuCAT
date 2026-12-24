@@ -227,6 +227,33 @@ TEST_CASE("CiA 402 regressions: soft-limit clamp no false 0x8611, extreme int32 
     CHECK_NEAR(h3.servo->actual_position(), 40'000, 100);
 }
 
+TEST_CASE("CiA 402 6502h CSP bit 7, 1C32/1C33 sync objects, 2013:6 C13.05, and 203Fh fault code") {
+    ServoHarness h;
+    // IEC 61800-7-201 / CiA 402-2: 6502h uses bit (mode - 1), so CSP (mode 8) is bit 7 (0x80).
+    CHECK_EQ(h.od.get_u32(0x6502U, 0U), 0x00000080U);
+    CHECK_EQ(h.od.get_u16(0x1C32U, 1U), 2U);
+    CHECK_EQ(h.od.get_u32(0x1C32U, 2U), 1'000'000U);
+    CHECK_EQ(h.od.get_u16(0x1C32U, 4U), 0x0004U);
+    CHECK_EQ(h.od.get_u16(0x1C33U, 1U), 2U);
+    CHECK_EQ(h.od.get_u16(0x1C33U, 4U), 0x0004U);
+    CHECK_EQ(h.od.get_u16(0x2013U, 6U), 1U);
+    CHECK_EQ(h.od.get_u16(0x203FU, 0U), 0U);
+
+    auto* c1305 = h.od.find_entry(0x2013U, 6U);
+    REQUIRE(c1305 != nullptr && c1305->on_write);
+    const std::array<uint8_t, 2> sync2{2U, 0U};
+    const std::array<uint8_t, 2> invalid_sync{3U, 0U};
+    CHECK_EQ(c1305->on_write(sync2), 0U);
+    CHECK_EQ(c1305->on_write(invalid_sync), sim::sdo_abort::kValueRangeExceeded);
+
+    // Fault code is mirrored into both 603Fh and 203Fh.
+    h.enable_drive(0);
+    h.servo->inject_fault(sim::cia402_err::kExternalFault);
+    h.step(0x000FU, 0);
+    CHECK_EQ(h.od.get_u16(0x603FU, 0U), sim::cia402_err::kExternalFault);
+    CHECK_EQ(h.od.get_u16(0x203FU, 0U), sim::cia402_err::kExternalFault);
+}
+
 int main() {
     return simucat::test::run_all_tests("test_cia402_servo");
 }

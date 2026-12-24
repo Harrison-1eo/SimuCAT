@@ -118,7 +118,7 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
         }
     };
 
-    // Reference-fixture variable/default PDO mappings for the LXM18ME CSP profile.
+    // Reference-fixture variable/default PDO mappings for the LXM18ME profile.
     add_mapping(0x1600U, "RxPDO Mapping 1", 3U, true,
                 {0x60400010U, 0x607A0020U, 0x60B80010U});
     add_mapping(0x1A00U, "TxPDO Mapping 1", 7U, true,
@@ -126,15 +126,76 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
                  0x60BC0020U, 0x603F0010U, 0x60FD0020U});
     add_mapping(0x1701U, "Fixed RxPDO 1", 4U, false,
                 {0x60400010U, 0x607A0020U, 0x60B80010U, 0x60FE0120U});
+    add_mapping(0x1702U, "Fixed RxPDO 2", 7U, false,
+                {0x60400010U, 0x607A0020U, 0x60FF0020U, 0x60710010U,
+                 0x60600008U, 0x60B80010U, 0x607F0020U});
+    add_mapping(0x1703U, "Fixed RxPDO 3", 7U, false,
+                {0x60400010U, 0x607A0020U, 0x60FF0020U, 0x60600008U,
+                 0x60B80010U, 0x60E00010U, 0x60E10010U});
+    add_mapping(0x1704U, "Fixed RxPDO 4", 9U, false,
+                {0x60400010U, 0x607A0020U, 0x60FF0020U, 0x60710010U,
+                 0x60600008U, 0x60B80010U, 0x607F0020U, 0x60E00010U,
+                 0x60E10010U});
+    add_mapping(0x1705U, "Fixed RxPDO 5", 8U, false,
+                {0x60400010U, 0x607A0020U, 0x60FF0020U, 0x60600008U,
+                 0x60B80010U, 0x60E00010U, 0x60E10010U, 0x60B20010U});
     add_mapping(0x1B01U, "Fixed TxPDO 1", 9U, false,
                 {0x603F0010U, 0x60410010U, 0x60640020U, 0x60770010U,
                  0x60F40020U, 0x60B90010U, 0x60BA0020U, 0x60BC0020U, 0x60FD0020U});
+    add_mapping(0x1B02U, "Fixed TxPDO 2", 9U, false,
+                {0x603F0010U, 0x60410010U, 0x60640020U, 0x60770010U,
+                 0x60610008U, 0x60B90010U, 0x60BA0020U, 0x60BC0020U, 0x60FD0020U});
+    add_mapping(0x1B03U, "Fixed TxPDO 3", 10U, false,
+                {0x603F0010U, 0x60410010U, 0x60640020U, 0x60770010U,
+                 0x60F40020U, 0x60610008U, 0x60B90010U, 0x60BA0020U,
+                 0x60BC0020U, 0x60FD0020U});
+    add_mapping(0x1B04U, "Fixed TxPDO 4", 10U, false,
+                {0x603F0010U, 0x60410010U, 0x60640020U, 0x60770010U,
+                 0x60610008U, 0x60F40020U, 0x60B90010U, 0x60BA0020U,
+                 0x60BC0020U, 0x606C0020U});
 
     // Factory PDO assignment of the real drive.
     od.add_u8(0x1C12U, 0U, "Number of Assigned RxPDOs", 1U, OdAccess::RW_PreOp);
     od.add_u16(0x1C12U, 1U, "RxPDO1", 0x1701U, OdAccess::RW_PreOp);
     od.add_u8(0x1C13U, 0U, "Number of Assigned TxPDOs", 1U, OdAccess::RW_PreOp);
     od.add_u16(0x1C13U, 1U, "TxPDO1", 0x1B01U, OdAccess::RW_PreOp);
+
+    // SyncManager 2/3 Synchronization Parameters (ETG.1020 1C32h/1C33h), matching
+    // real LXM18ME hardware (sync mode 2 = DC SYNC0, supported mask 0x0004).
+    auto add_sm_sync = [&od](uint16_t idx, const char* obj_name) {
+        od.ensure_object(idx, obj_name, 9U, coe_type::kUint16);
+        od.add_u8(idx, 0U, "Number of Entries", 4U, OdAccess::RO);
+        od.add_u16(idx, 1U, "Sync type", 2U, OdAccess::RW_PreOp);
+        od.add_u32(idx, 2U, "Cycle time", 1'000'000U, OdAccess::RW_PreOp);
+        od.add_u32(idx, 3U, "Shift time", 0U, OdAccess::RO);
+        od.add_u16(idx, 4U, "Sync types supported", 0x0004U, OdAccess::RO);
+        if (auto* e = od.find_entry(idx, 1U)) {
+            e->on_write = [](std::span<const uint8_t> data) -> uint32_t {
+                if (data.size() != 2U) return sdo_abort::kDataTypeLengthMismatch;
+                const uint16_t mode = proto::read_u16_le(data.data());
+                return (mode == 0U || mode == 1U || mode == 2U)
+                           ? 0U
+                           : sdo_abort::kValueRangeExceeded;
+            };
+        }
+    };
+    add_sm_sync(0x1C32U, "SM2 output synchronization");
+    add_sm_sync(0x1C33U, "SM3 input synchronization");
+
+    // Lexium 18ME manufacturer objects observed on real hardware:
+    // - 2013h:06 (C13.05): EtherCAT sync tolerance (1 = strict <1us, 2 = relaxed >1us)
+    // - 203Fh:00: manufacturer error code (uint16 on real firmware)
+    od.ensure_object(0x2013U, "Communication sync parameters", 9U, coe_type::kUint16);
+    od.add_u8(0x2013U, 0U, "Number of Entries", 6U, OdAccess::RO);
+    od.add_u16(0x2013U, 6U, "C13.05 Sync setting", 1U, OdAccess::RW);
+    if (auto* e = od.find_entry(0x2013U, 6U)) {
+        e->on_write = [](std::span<const uint8_t> data) -> uint32_t {
+            if (data.size() != 2U) return sdo_abort::kDataTypeLengthMismatch;
+            const uint16_t val = proto::read_u16_le(data.data());
+            return (val == 1U || val == 2U) ? 0U : sdo_abort::kValueRangeExceeded;
+        };
+    }
+    od.add_u16(0x203FU, 0U, "Manufacturer error code", 0U, OdAccess::RO, false, true);
 
     // CiA 402 motion/control objects.
     od.add_u16(0x603FU, 0U, "Error Code", 0U, OdAccess::RO, false, true);
@@ -163,6 +224,7 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
     od.add_u32(0x6065U, 0U, "Following error window", cfg_.following_error_window, OdAccess::RW);
     od.add_u16(0x6066U, 0U, "Following error time out", cfg_.following_error_timeout_ms, OdAccess::RW);
     od.add_i32(0x606CU, 0U, "Velocity actual value", 0, OdAccess::RO, false, true);
+    od.add_i16(0x6071U, 0U, "Target torque", 0, OdAccess::RW, true, false);
     od.add_i16(0x6077U, 0U, "Torque actual value", 0, OdAccess::RO, false, true);
     od.add_i32(0x607AU, 0U, "Target position", cfg_.initial_position, OdAccess::RW, true, false);
 
@@ -173,7 +235,7 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
 
     od.add_u32(0x607FU, 0U, "Max profile velocity",
                static_cast<uint32_t>(std::clamp(cfg_.max_velocity_cps, 0.0, 4294967295.0)),
-               OdAccess::RW);
+               OdAccess::RW, true, false);
     od.add_u32(0x6085U, 0U, "Quick stop deceleration",
                static_cast<uint32_t>(std::clamp(cfg_.quick_stop_decel_cps2, 1.0, 4294967295.0)),
                OdAccess::RW);
@@ -192,15 +254,20 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
     od.add_u32(0x6091U, 1U, "Motor revolutions", cfg_.gear_motor_revs, OdAccess::RO);
     od.add_u32(0x6091U, 2U, "Shaft revolutions", cfg_.gear_shaft_revs, OdAccess::RO);
 
+    od.add_i16(0x60B2U, 0U, "Torque offset", 0, OdAccess::RW, true, false);
     od.add_u16(0x60B8U, 0U, "Touch probe function", 0U, OdAccess::RW, true, false);
     od.add_u16(0x60B9U, 0U, "Touch probe status", 0U, OdAccess::RO, false, true);
     od.add_i32(0x60BAU, 0U, "Touch probe pos1 pos value", 0, OdAccess::RO, false, true);
     od.add_i32(0x60BCU, 0U, "Touch probe pos2 pos value", 0, OdAccess::RO, false, true);
+    od.add_u16(0x60E0U, 0U, "Positive torque limit value", 3000U, OdAccess::RW, true, false);
+    od.add_u16(0x60E1U, 0U, "Negative torque limit value", 3000U, OdAccess::RW, true, false);
     od.add_u32(0x60FEU, 1U, "Physical outputs", 0U, OdAccess::RW, true, false);
 
     od.add_i32(0x60F4U, 0U, "Following error actual value", 0, OdAccess::RO, false, true);
     od.add_u32(0x60FDU, 0U, "Digital inputs", 0U, OdAccess::RO, false, true);
-    od.add_u32(0x6502U, 0U, "Supported drive modes", 0x00000040U, OdAccess::RO);
+    od.add_i32(0x60FFU, 0U, "Target velocity", 0, OdAccess::RW, true, false);
+    // IEC 61800-7-201 / CiA 402-2 6502h: bit (mode - 1), so mode 8 (CSP) is bit 7 (0x80).
+    od.add_u32(0x6502U, 0U, "Supported drive modes", 0x00000080U, OdAccess::RO);
 
     // SDO mode writes must fail for unsupported modes.  PDO writes to 6060 are
     // ignored by the cycle logic, matching the LXM18ME manual (mode unchanged).
@@ -665,6 +732,7 @@ void Cia402ServoDevice::on_cycle_step(double dt_sec, DeviceContext& ctx) {
     const int32_t user_ferr = following_error();
 
     ctx.od->set_u8(0x1001U, 0U, (error_code_ != 0U) ? 0x01U : 0x00U);
+    ctx.od->set_u16(0x203FU, 0U, error_code_);
     ctx.od->set_u16(0x603FU, 0U, error_code_);
     ctx.od->set_u16(0x6041U, 0U, statusword_);
     ctx.od->set_i8(0x6061U, 0U, mode_display_);

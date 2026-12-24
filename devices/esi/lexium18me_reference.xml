@@ -329,7 +329,7 @@
                 <Type>UDINT</Type>
                 <BitSize>32</BitSize>
                 <Info>
-                  <DefaultValue>#x00000040</DefaultValue>
+                  <DefaultValue>#x00000080</DefaultValue>
                 </Info>
                 <Flags>
                   <Access>ro</Access>
@@ -861,6 +861,148 @@
                 </Flags>
               </Object>
               <Object>
+                <Index>#x1C32</Index>
+                <Name>SM2 output synchronization</Name>
+                <Type>UINT</Type>
+                <BitSize>112</BitSize>
+                <Info>
+                  <SubItem>
+                    <SubIdx>0</SubIdx>
+                    <Name>SubIndex 000</Name>
+                    <Type>USINT</Type>
+                    <BitSize>8</BitSize>
+                    <Info><DefaultValue>#x04</DefaultValue></Info>
+                    <Flags><Access>ro</Access></Flags>
+                  </SubItem>
+                  <SubItem>
+                    <SubIdx>1</SubIdx>
+                    <Name>Sync type</Name>
+                    <Type>UINT</Type>
+                    <BitSize>16</BitSize>
+                    <Info><DefaultValue>#x0002</DefaultValue></Info>
+                    <Flags><Access>rw</Access></Flags>
+                  </SubItem>
+                  <SubItem>
+                    <SubIdx>2</SubIdx>
+                    <Name>Cycle time</Name>
+                    <Type>UDINT</Type>
+                    <BitSize>32</BitSize>
+                    <Info><DefaultValue>1000000</DefaultValue></Info>
+                    <Flags><Access>rw</Access></Flags>
+                  </SubItem>
+                  <SubItem>
+                    <SubIdx>3</SubIdx>
+                    <Name>Shift time</Name>
+                    <Type>UDINT</Type>
+                    <BitSize>32</BitSize>
+                    <Info><DefaultValue>0</DefaultValue></Info>
+                    <Flags><Access>ro</Access></Flags>
+                  </SubItem>
+                  <SubItem>
+                    <SubIdx>4</SubIdx>
+                    <Name>Sync types supported</Name>
+                    <Type>UINT</Type>
+                    <BitSize>16</BitSize>
+                    <Info><DefaultValue>#x0004</DefaultValue></Info>
+                    <Flags><Access>ro</Access></Flags>
+                  </SubItem>
+                </Info>
+                <Flags>
+                  <Access>rw</Access>
+                </Flags>
+              </Object>
+              <Object>
+                <Index>#x1C33</Index>
+                <Name>SM3 input synchronization</Name>
+                <Type>UINT</Type>
+                <BitSize>112</BitSize>
+                <Info>
+                  <SubItem>
+                    <SubIdx>0</SubIdx>
+                    <Name>SubIndex 000</Name>
+                    <Type>USINT</Type>
+                    <BitSize>8</BitSize>
+                    <Info><DefaultValue>#x04</DefaultValue></Info>
+                    <Flags><Access>ro</Access></Flags>
+                  </SubItem>
+                  <SubItem>
+                    <SubIdx>1</SubIdx>
+                    <Name>Sync type</Name>
+                    <Type>UINT</Type>
+                    <BitSize>16</BitSize>
+                    <Info><DefaultValue>#x0002</DefaultValue></Info>
+                    <Flags><Access>rw</Access></Flags>
+                  </SubItem>
+                  <SubItem>
+                    <SubIdx>2</SubIdx>
+                    <Name>Cycle time</Name>
+                    <Type>UDINT</Type>
+                    <BitSize>32</BitSize>
+                    <Info><DefaultValue>1000000</DefaultValue></Info>
+                    <Flags><Access>rw</Access></Flags>
+                  </SubItem>
+                  <SubItem>
+                    <SubIdx>3</SubIdx>
+                    <Name>Shift time</Name>
+                    <Type>UDINT</Type>
+                    <BitSize>32</BitSize>
+                    <Info><DefaultValue>0</DefaultValue></Info>
+                    <Flags><Access>ro</Access></Flags>
+                  </SubItem>
+                  <SubItem>
+                    <SubIdx>4</SubIdx>
+                    <Name>Sync types supported</Name>
+                    <Type>UINT</Type>
+                    <BitSize>16</BitSize>
+                    <Info><DefaultValue>#x0004</DefaultValue></Info>
+                    <Flags><Access>ro</Access></Flags>
+                  </SubItem>
+                </Info>
+                <Flags>
+                  <Access>rw</Access>
+                </Flags>
+              </Object>
+              <Object>
+                <Index>#x2013</Index>
+                <Name>Communication sync parameters</Name>
+                <Type>UINT</Type>
+                <BitSize>24</BitSize>
+                <Info>
+                  <SubItem>
+                    <SubIdx>0</SubIdx>
+                    <Name>SubIndex 000</Name>
+                    <Type>USINT</Type>
+                    <BitSize>8</BitSize>
+                    <Info><DefaultValue>#x06</DefaultValue></Info>
+                    <Flags><Access>ro</Access></Flags>
+                  </SubItem>
+                  <SubItem>
+                    <SubIdx>6</SubIdx>
+                    <Name>C13.05 Sync setting</Name>
+                    <Type>UINT</Type>
+                    <BitSize>16</BitSize>
+                    <Info><DefaultValue>#x0001</DefaultValue></Info>
+                    <Flags><Access>rw</Access></Flags>
+                  </SubItem>
+                </Info>
+                <Flags>
+                  <Access>rw</Access>
+                </Flags>
+              </Object>
+              <Object>
+                <Index>#x203F</Index>
+                <Name>Manufacturer error code</Name>
+                <Type>UINT</Type>
+                <BitSize>16</BitSize>
+                <Info>
+                  <DefaultValue>#x0000</DefaultValue>
+                </Info>
+                <Flags>
+                  <Access>ro</Access>
+                  <PdoMapping>T</PdoMapping>
+                </Flags>
+              </Object>
+              <Object>
                 <Index>#x60F4</Index>
                 <Name>Following error actual value</Name>
                 <Type>DINT</Type>
@@ -943,6 +1085,48 @@
             <Name LcId="1033">Controlword</Name>
             <DataType>UINT</DataType>
           </Entry>
+          <Entry>
+            <Index>#x607A</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Target position</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60FF</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Target velocity</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6071</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Target torque</Name>
+            <DataType>INT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6060</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>8</BitLen>
+            <Name LcId="1033">Modes of operation</Name>
+            <DataType>SINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60B8</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Touch probe function</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x607F</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Max profile velocity</Name>
+            <DataType>UDINT</DataType>
+          </Entry>
         </RxPdo>
         <RxPdo Fixed="1">
           <Index>#x1703</Index>
@@ -952,6 +1136,48 @@
             <SubIndex>0</SubIndex>
             <BitLen>16</BitLen>
             <Name LcId="1033">Controlword</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x607A</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Target position</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60FF</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Target velocity</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6060</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>8</BitLen>
+            <Name LcId="1033">Modes of operation</Name>
+            <DataType>SINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60B8</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Touch probe function</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60E0</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Positive torque limit value</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60E1</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Negative torque limit value</Name>
             <DataType>UINT</DataType>
           </Entry>
         </RxPdo>
@@ -965,6 +1191,62 @@
             <Name LcId="1033">Controlword</Name>
             <DataType>UINT</DataType>
           </Entry>
+          <Entry>
+            <Index>#x607A</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Target position</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60FF</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Target velocity</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6071</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Target torque</Name>
+            <DataType>INT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6060</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>8</BitLen>
+            <Name LcId="1033">Modes of operation</Name>
+            <DataType>SINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60B8</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Touch probe function</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x607F</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Max profile velocity</Name>
+            <DataType>UDINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60E0</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Positive torque limit value</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60E1</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Negative torque limit value</Name>
+            <DataType>UINT</DataType>
+          </Entry>
         </RxPdo>
         <RxPdo Fixed="1">
           <Index>#x1705</Index>
@@ -975,6 +1257,55 @@
             <BitLen>16</BitLen>
             <Name LcId="1033">Controlword</Name>
             <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x607A</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Target position</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60FF</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Target velocity</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6060</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>8</BitLen>
+            <Name LcId="1033">Modes of operation</Name>
+            <DataType>SINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60B8</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Touch probe function</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60E0</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Positive torque limit value</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60E1</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Negative torque limit value</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60B2</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Torque offset</Name>
+            <DataType>INT</DataType>
           </Entry>
         </RxPdo>
         <TxPdo Fixed="0">
@@ -1101,33 +1432,215 @@
           <Index>#x1B02</Index>
           <Name LcId="1033">Inputs</Name>
           <Entry>
+            <Index>#x603F</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Error code</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
             <Index>#x6041</Index>
             <SubIndex>0</SubIndex>
             <BitLen>16</BitLen>
             <Name LcId="1033">Status word</Name>
             <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6064</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Position actual value</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6077</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Torque actual value</Name>
+            <DataType>INT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6061</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>8</BitLen>
+            <Name LcId="1033">Modes of operation display</Name>
+            <DataType>SINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60B9</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Touch probe status</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60BA</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Touch probe pos1 pos value</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60BC</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Touch probe pos2 pos value</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60FD</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Digital inputs</Name>
+            <DataType>UDINT</DataType>
           </Entry>
         </TxPdo>
         <TxPdo Fixed="1">
           <Index>#x1B03</Index>
           <Name LcId="1033">Inputs</Name>
           <Entry>
-            <Index>#x6041</Index>
+            <Index>#x603F</Index>
             <SubIndex>0</SubIndex>
             <BitLen>16</BitLen>
-            <Name LcId="1033">Status word</Name>
+            <Name LcId="1033">Error code</Name>
             <DataType>UINT</DataType>
           </Entry>
-        </TxPdo>
-        <TxPdo Fixed="1">
-          <Index>#x1B04</Index>
-          <Name LcId="1033">Inputs</Name>
           <Entry>
             <Index>#x6041</Index>
             <SubIndex>0</SubIndex>
             <BitLen>16</BitLen>
             <Name LcId="1033">Status word</Name>
             <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6064</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Position actual value</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6077</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Torque actual value</Name>
+            <DataType>INT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60F4</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Following error actual value</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6061</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>8</BitLen>
+            <Name LcId="1033">Modes of operation display</Name>
+            <DataType>SINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60B9</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Touch probe status</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60BA</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Touch probe pos1 pos value</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60BC</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Touch probe pos2 pos value</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60FD</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Digital inputs</Name>
+            <DataType>UDINT</DataType>
+          </Entry>
+        </TxPdo>
+        <TxPdo Fixed="1">
+          <Index>#x1B04</Index>
+          <Name LcId="1033">Inputs</Name>
+          <Entry>
+            <Index>#x603F</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Error code</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6041</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Status word</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6064</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Position actual value</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6077</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Torque actual value</Name>
+            <DataType>INT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x6061</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>8</BitLen>
+            <Name LcId="1033">Modes of operation display</Name>
+            <DataType>SINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60F4</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Following error actual value</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60B9</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>16</BitLen>
+            <Name LcId="1033">Touch probe status</Name>
+            <DataType>UINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60BA</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Touch probe pos1 pos value</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x60BC</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Touch probe pos2 pos value</Name>
+            <DataType>DINT</DataType>
+          </Entry>
+          <Entry>
+            <Index>#x606C</Index>
+            <SubIndex>0</SubIndex>
+            <BitLen>32</BitLen>
+            <Name LcId="1033">Velocity actual value</Name>
+            <DataType>DINT</DataType>
           </Entry>
         </TxPdo>
         <Fmmu>Outputs</Fmmu>
