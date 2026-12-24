@@ -16,7 +16,7 @@ slaves:
     clock_drift_ppm: 0.0
     servo:
       max_velocity_cps: 104857600
-      max_acceleration_cps2: 5000000000
+      max_acceleration_cps2: 4294967295
       following_error_window: 1048576
       following_error_timeout_ms: 0
       soft_limit_min: -83886080
@@ -34,7 +34,7 @@ slaves:
     clock_drift_ppm: 15.0
     servo:
       max_velocity_cps: 104857600
-      max_acceleration_cps2: 5000000000
+      max_acceleration_cps2: 4294967295
       following_error_window: 1048576
       following_error_timeout_ms: 0
       soft_limit_min: -83886080

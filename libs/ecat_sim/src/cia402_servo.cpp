@@ -13,6 +13,15 @@ namespace {
     return static_cast<int32_t>(std::clamp(v, -2147483648.0, 2147483647.0));
 }
 
+[[nodiscard]] bool allowed_quick_stop_option(int16_t code) noexcept {
+    return code == 0 || code == 2 || code == 3 || code == 6 || code == 7;
+}
+
+[[nodiscard]] bool allowed_fault_reaction_option(int16_t code) noexcept {
+    // Manual 605Eh: -5..4.  -2 and 1 require the unmodeled 6084/609A ramp.
+    return code >= -5 && code <= 4 && code != -2 && code != 1;
+}
+
 }  // namespace
 
 const char* cia402_state_name(Cia402State st) noexcept {
@@ -31,6 +40,7 @@ const char* cia402_state_name(Cia402State st) noexcept {
 
 Cia402ServoDevice::Cia402ServoDevice(Cia402ServoConfig cfg)
     : cfg_(std::move(cfg)),
+      initial_cfg_(cfg_),
       brake_released_(cfg_.brake_release_ms <= 0.0) {
     pos_counts_ = static_cast<double>(cfg_.initial_position) * compute_position_scale();
 }
@@ -44,7 +54,7 @@ int32_t Cia402ServoDevice::actual_velocity() const noexcept {
 }
 
 int32_t Cia402ServoDevice::following_error() const noexcept {
-    return clamp_i32(static_cast<double>(following_error_) / compute_position_scale());
+    return clamp_i32(following_error_ / compute_position_scale());
 }
 
 double Cia402ServoDevice::compute_position_scale() const noexcept {
@@ -56,17 +66,53 @@ double Cia402ServoDevice::compute_position_scale() const noexcept {
 }
 
 void Cia402ServoDevice::on_init(DeviceContext& ctx) {
+    // Re-initialisation must be a complete runtime reset: no controlword
+    // edge, latched fault/probe value, pending PDO rejection or stale elapsed
+    // timer from the previous session may survive it.  Configuration values
+    // are restored from the construction-time snapshot because on_cycle_step
+    // converts OD user units into internal motor counts.
+    cfg_ = initial_cfg_;
+    od_ = ctx.od;
+    al_state_ = AlState::Init;
     state_ = Cia402State::SwitchOnDisabled;
     error_code_ = cia402_err::kNoError;
+    last_controlword_ = 0U;
+    statusword_ = 0U;
+    mode_display_ = 8;
+
     const double scale = compute_position_scale();
     pos_counts_ = static_cast<double>(cfg_.initial_position) * scale;
     vel_cps_ = 0.0;
+    prev_target_counts_ = 0.0;
+    has_prev_target_ = false;
+    torque_actual_ = 0;
     following_error_ = 0;
     following_error_warning_ = false;
+    just_entered_op_enabled_ = false;
     brake_released_ = (cfg_.brake_release_ms <= 0.0);
     brake_engaging_ = false;
     brake_timer_ms_ = 0.0;
     following_err_timer_ms_ = 0.0;
+    digital_inputs_ = 0U;
+    forced_neg_limit_ = false;
+    forced_pos_limit_ = false;
+    forced_home_switch_ = false;
+    quick_stop_option_ = 2;
+    fault_reaction_option_ = 2;
+    torque_limit_pos_ = 3000U;
+    torque_limit_neg_ = 3000U;
+    max_torque_limit_ = 3000U;
+
+    touch_probe_previous_function_ = 0U;
+    touch_probe_status_ = 0U;
+    touch_probe_positions_.fill(0);
+    touch_probe_counters_.fill(0U);
+    touch_probe_pending_edges_ = 0U;
+    touch_probe_input_levels_ = 0U;
+    physical_outputs_ = 0U;
+    digital_output_command_ = 0U;
+    digital_output_readback_ = 0U;
+    last_pdo_reject_abort_ = 0U;
     statusword_ = compute_statusword();
 
     if (ctx.od) {
@@ -74,13 +120,36 @@ void Cia402ServoDevice::on_init(DeviceContext& ctx) {
             ctx.od->load_esi_device(*ctx.esi);
         }
         populate_object_dictionary(*ctx.od);
+        ctx.od->clear_pdo_write_failure();
         ctx.od->set_u16(0x6041U, 0U, statusword_);
         ctx.od->set_i32(0x6064U, 0U, cfg_.initial_position);
         ctx.od->set_i32(0x607AU, 0U, cfg_.initial_position);
+        ctx.od->set_u16(0x60B9U, 0U, 0U);
+        ctx.od->set_i32(0x60BAU, 0U, 0);
+        ctx.od->set_i32(0x60BBU, 0U, 0);
+        ctx.od->set_i32(0x60BCU, 0U, 0);
+        ctx.od->set_i32(0x60BDU, 0U, 0);
+        ctx.od->set_u16(0x60D5U, 0U, 0U);
+        ctx.od->set_u16(0x60D6U, 0U, 0U);
+        ctx.od->set_u16(0x60D7U, 0U, 0U);
+        ctx.od->set_u16(0x60D8U, 0U, 0U);
+        ctx.od->set_u32(0x60FEU, 1U, 0U);
+        ctx.od->set_u32(0x60FEU, 2U, 0U);
         ctx.od->rebuild_pdo_maps();
     }
     if (ctx.od && !ctx.tx_pdo.empty()) {
         ctx.od->pack_tx_pdo(ctx.tx_pdo);
+    }
+}
+
+void Cia402ServoDevice::set_cycle_time_us(uint32_t cycle_time_us) noexcept {
+    if (cycle_time_us == 0U) return;
+    cycle_time_us_ = cycle_time_us;
+    if (od_ != nullptr) {
+        const uint32_t ns = cycle_time_us > (0xFFFFFFFFU / 1000U) ? 0xFFFFFFFFU
+                                                                 : cycle_time_us * 1000U;
+        od_->set_u32(0x1C32U, 2U, ns);
+        od_->set_u32(0x1C33U, 2U, ns);
     }
 }
 
@@ -100,7 +169,8 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
     od.add_u32(0x1018U, 3U, "Revision Number", cfg_.revision_no, OdAccess::RO);
     od.add_u32(0x1018U, 4U, "Serial Number", cfg_.serial_no, OdAccess::RO);
 
-    // SyncManager Communication Type (0x1C00)
+    // SyncManager Communication Type (0x1C00): ARRAY of USINT values.
+    od.ensure_object(0x1C00U, "Sync manager type", 8U, coe_type::kUint8);
     od.add_u8(0x1C00U, 0U, "Number of used SM channels", 4U, OdAccess::RO);
     od.add_u8(0x1C00U, 1U, "SM0 Type", 1U, OdAccess::RO);
     od.add_u8(0x1C00U, 2U, "SM1 Type", 2U, OdAccess::RO);
@@ -109,11 +179,19 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
 
     auto add_mapping = [&od](uint16_t index, const char* name, uint8_t count,
                              bool writable, std::initializer_list<uint32_t> values) {
+        // The real ESI defines ten 32-bit mapping slots; unused ones are
+        // zero.  Keep the same layout so Complete Access uploads match the
+        // official object size.
+        od.ensure_object(index, name, 9U, coe_type::kUint32);
         od.add_u8(index, 0U, "Number of Entries", count,
                   writable ? OdAccess::RW_PreOp : OdAccess::RO);
         uint8_t sub = 1U;
         for (const uint32_t value : values) {
             od.add_u32(index, sub++, name, value,
+                       writable ? OdAccess::RW_PreOp : OdAccess::RO);
+        }
+        for (uint8_t pad = sub; pad <= 10U; ++pad) {
+            od.add_u32(index, pad, name, 0U,
                        writable ? OdAccess::RW_PreOp : OdAccess::RO);
         }
     };
@@ -155,6 +233,8 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
                  0x60BC0020U, 0x606C0020U});
 
     // Factory PDO assignment of the real drive.
+    od.ensure_object(0x1C12U, "RxPDO assign", 8U, coe_type::kUint16);
+    od.ensure_object(0x1C13U, "TxPDO assign", 8U, coe_type::kUint16);
     od.add_u8(0x1C12U, 0U, "Number of Assigned RxPDOs", 1U, OdAccess::RW_PreOp);
     od.add_u16(0x1C12U, 1U, "RxPDO1", 0x1701U, OdAccess::RW_PreOp);
     od.add_u8(0x1C13U, 0U, "Number of Assigned TxPDOs", 1U, OdAccess::RW_PreOp);
@@ -162,21 +242,46 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
 
     // SyncManager 2/3 Synchronization Parameters (ETG.1020 1C32h/1C33h), matching
     // real LXM18ME hardware (sync mode 2 = DC SYNC0, supported mask 0x0004).
-    auto add_sm_sync = [&od](uint16_t idx, const char* obj_name) {
+    auto add_sm_sync = [&od, this](uint16_t idx, const char* obj_name) {
         od.ensure_object(idx, obj_name, 9U, coe_type::kUint16);
-        od.add_u8(idx, 0U, "Number of Entries", 4U, OdAccess::RO);
-        od.add_u16(idx, 1U, "Sync type", 2U, OdAccess::RW_PreOp);
-        od.add_u32(idx, 2U, "Cycle time", 1'000'000U, OdAccess::RW_PreOp);
+        const uint32_t cycle_ns = cycle_time_us_ > (0xFFFFFFFFU / 1000U)
+                                      ? 0xFFFFFFFFU
+                                      : cycle_time_us_ * 1000U;
+        // Official LXM18ME V001 ESI DT1C32/DT1C33 layout: Sync mode, Cycle
+        // time, supported mask and optional ETG.1020 diagnostic fields.
+        od.add_u8(idx, 0U, "Number of Entries", static_cast<uint8_t>(19U), OdAccess::RO);
+        od.add_u16(idx, 1U, "Sync mode", 2U, OdAccess::RW);
+        od.add_u32(idx, 2U, "Cycle time", cycle_ns, OdAccess::RW);
         od.add_u32(idx, 3U, "Shift time", 0U, OdAccess::RO);
-        od.add_u16(idx, 4U, "Sync types supported", 0x0004U, OdAccess::RO);
+        od.add_u16(idx, 4U, "Sync modes supported", 0x0004U, OdAccess::RO);
+        od.add_u32(idx, 5U, "Minimum cycle time", 0U, OdAccess::RO);
+        od.add_u32(idx, 6U, "Calc and copy time", 0U, OdAccess::RO);
+        od.add_u16(idx, 8U, "Get Cycle Time", 0U, OdAccess::RW);
+        od.add_u32(idx, 9U, "Delay Time", 0U, OdAccess::RO);
+        od.add_u32(idx, 10U, "Sync0 Cycle Time", cycle_ns, OdAccess::RW);
+        od.add_u16(idx, 11U, "SmEventMissedCounter", 0U, OdAccess::RO);
+        od.add_u16(idx, 12U, "Cycle exceed counter", 0U, OdAccess::RO);
+        const std::array<uint8_t, 1> sync_err0{0U};
+        od.add_entry(idx, 19U, "Sync Error", coe_type::kBool, 1U, OdAccess::RO,
+                     sync_err0);
         if (auto* e = od.find_entry(idx, 1U)) {
             e->on_write = [](std::span<const uint8_t> data) -> uint32_t {
                 if (data.size() != 2U) return sdo_abort::kDataTypeLengthMismatch;
                 const uint16_t mode = proto::read_u16_le(data.data());
-                return (mode == 0U || mode == 1U || mode == 2U)
-                           ? 0U
-                           : sdo_abort::kValueRangeExceeded;
+                // Only DC SYNC0 (sync type 2, mask bit 0x0004) is implemented;
+                // FreeRun/SM-event/DC SYNC1+ are incompatible with this drive.
+                return (mode == 2U) ? 0U : sdo_abort::kGeneralParamIncompat;
             };
+        }
+        for (const uint8_t sub : std::array<uint8_t, 2>{2U, 10U}) {
+            if (auto* e = od.find_entry(idx, sub)) {
+                e->on_write = [](std::span<const uint8_t> data) -> uint32_t {
+                    if (data.size() != 4U) return sdo_abort::kDataTypeLengthMismatch;
+                    return proto::read_u32_le(data.data()) == 0U
+                               ? sdo_abort::kValueRangeExceeded
+                               : 0U;
+                };
+            }
         }
     };
     add_sm_sync(0x1C32U, "SM2 output synchronization");
@@ -207,10 +312,13 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
     auto validate_option = [](std::span<const uint8_t> data, bool quick_stop) -> uint32_t {
         if (data.size() != 2U) return sdo_abort::kDataTypeLengthMismatch;
         const int16_t code = static_cast<int16_t>(proto::read_u16_le(data.data()));
-        // Phase 1 implements only option 2 (ramp down on 6085h and then
-        // disable the drive).  Do not advertise or accept other option codes
-        // whose state transitions/ramps are not implemented.
-        const bool ok = quick_stop ? (code == 2) : (code == 2);
+        // Manual 605Ah: 0,1,2,3,5,6,7; we implement 0 (free), 2 (6085 ramp),
+        // 3 (immediate) and 6/7 (6085 ramp / immediate and hold position).
+        // Options 1 and 5 require the 6084h/609Ah profile ramp which is not
+        // modeled, so they are rejected instead of silently using 6085h.
+        // Manual 605Eh: -5..4.  -2 and 1 need 6084h/609Ah and are rejected.
+        const bool ok = quick_stop ? allowed_quick_stop_option(code)
+                                   : allowed_fault_reaction_option(code);
         return ok ? 0U : sdo_abort::kValueRangeExceeded;
     };
     if (auto* e = od.find_entry(0x605AU, 0U)) {
@@ -230,8 +338,23 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
 
     od.ensure_object(0x607DU, "Software position limit", 9U, coe_type::kInt32);
     od.add_u8(0x607DU, 0U, "Number of Entries", 2U, OdAccess::RO);
-    od.add_i32(0x607DU, 1U, "Min position limit", cfg_.soft_limit_min, OdAccess::RW);
-    od.add_i32(0x607DU, 2U, "Max position limit", cfg_.soft_limit_max, OdAccess::RW);
+    od.add_i32(0x607DU, 1U, "Min position limit", cfg_.soft_limit_min, OdAccess::RW, true, false);
+    od.add_i32(0x607DU, 2U, "Max position limit", cfg_.soft_limit_max, OdAccess::RW, true, false);
+    if (auto* limit_obj = od.find_object(0x607DU)) {
+        // 06090030 on SDO/Complete Access; cyclic PDO writes that bypass the
+        // object-level check remain fail-closed in on_cycle_step().
+        limit_obj->validate = [](const OdObject& object) -> uint32_t {
+            auto it_min = object.subs.find(1U);
+            auto it_max = object.subs.find(2U);
+            if (it_min == object.subs.end() || it_max == object.subs.end() ||
+                it_min->second.data.size() < 4U || it_max->second.data.size() < 4U) {
+                return sdo_abort::kGeneralParamIncompat;
+            }
+            const int32_t min_value = proto::read_i32_le(it_min->second.data.data());
+            const int32_t max_value = proto::read_i32_le(it_max->second.data.data());
+            return (min_value > max_value) ? sdo_abort::kValueRangeExceeded : 0U;
+        };
+    }
 
     od.add_u32(0x607FU, 0U, "Max profile velocity",
                static_cast<uint32_t>(std::clamp(cfg_.max_velocity_cps, 0.0, 4294967295.0)),
@@ -248,20 +371,85 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
         }
     }
 
+    // CiA 402 profile-mode maximum acceleration/deceleration (60C5h/60C6h).
+    // The manual scopes these to PP/PV/HM, not CSP; expose them as compatible
+    // U32 objects/defaults without using them to clamp CSP (which is governed
+    // by Cia402ServoConfig max_acceleration_cps2/max_deceleration_cps2).
+    od.add_u32(0x60C5U, 0U, "Max acceleration",
+               static_cast<uint32_t>(std::clamp(cfg_.max_acceleration_cps2, 1.0, 4294967295.0)),
+               OdAccess::RW, true, false);
+    od.add_u32(0x60C6U, 0U, "Max deceleration",
+               static_cast<uint32_t>(std::clamp(cfg_.max_deceleration_cps2, 1.0, 4294967295.0)),
+               OdAccess::RW, true, false);
+    od.add_u16(0x6072U, 0U, "Max torque", 3000U, OdAccess::RW, true, false);
+
     // LXM18ME exposes gear ratio read-only (no 6092 feed constant / no 60C2).
     od.ensure_object(0x6091U, "Gear ratio", 8U, coe_type::kUint32);
     od.add_u8(0x6091U, 0U, "Number of Entries", 2U, OdAccess::RO);
-    od.add_u32(0x6091U, 1U, "Motor revolutions", cfg_.gear_motor_revs, OdAccess::RO);
-    od.add_u32(0x6091U, 2U, "Shaft revolutions", cfg_.gear_shaft_revs, OdAccess::RO);
+    // Object-level Access is RO in the official V001 ESI; the object's RO
+    // semantics take precedence over its DT6091 per-subitem PDO flag.  Do not
+    // advertise these read-only entries as mappable (that would be
+    // contradictory and unenforceable), and never turn them into RW.
+    od.add_u32(0x6091U, 1U, "Motor revolutions", cfg_.gear_motor_revs, OdAccess::RO, false, false);
+    od.add_u32(0x6091U, 2U, "Shaft revolutions", cfg_.gear_shaft_revs, OdAccess::RO, false, false);
 
     od.add_i16(0x60B2U, 0U, "Torque offset", 0, OdAccess::RW, true, false);
     od.add_u16(0x60B8U, 0U, "Touch probe function", 0U, OdAccess::RW, true, false);
     od.add_u16(0x60B9U, 0U, "Touch probe status", 0U, OdAccess::RO, false, true);
     od.add_i32(0x60BAU, 0U, "Touch probe pos1 pos value", 0, OdAccess::RO, false, true);
+    od.add_i32(0x60BBU, 0U, "Touch probe pos1 neg value", 0, OdAccess::RO, false, true);
     od.add_i32(0x60BCU, 0U, "Touch probe pos2 pos value", 0, OdAccess::RO, false, true);
+    od.add_i32(0x60BDU, 0U, "Touch probe pos2 neg value", 0, OdAccess::RO, false, true);
+    od.add_u16(0x60D5U, 0U, "Touch probe 1 pos counter", 0U, OdAccess::RO, false, true);
+    od.add_u16(0x60D6U, 0U, "Touch probe 1 neg counter", 0U, OdAccess::RO, false, true);
+    od.add_u16(0x60D7U, 0U, "Touch probe 2 pos counter", 0U, OdAccess::RO, false, true);
+    od.add_u16(0x60D8U, 0U, "Touch probe 2 neg counter", 0U, OdAccess::RO, false, true);
+
     od.add_u16(0x60E0U, 0U, "Positive torque limit value", 3000U, OdAccess::RW, true, false);
     od.add_u16(0x60E1U, 0U, "Negative torque limit value", 3000U, OdAccess::RW, true, false);
+    for (const uint16_t idx : std::array<uint16_t, 3>{0x6072U, 0x60E0U, 0x60E1U}) {
+        if (auto* e = od.find_entry(idx, 0U)) {
+            e->on_write = [](std::span<const uint8_t> data) -> uint32_t {
+                if (data.size() != 2U) return sdo_abort::kDataTypeLengthMismatch;
+                const uint16_t value = proto::read_u16_le(data.data());
+                return value <= 4000U ? 0U : sdo_abort::kValueRangeExceeded;
+            };
+        }
+    }
+
+    od.ensure_object(0x60FEU, "Digital outputs", 9U, coe_type::kUint32);
+    od.add_u8(0x60FEU, 0U, "Number of Entries", 2U, OdAccess::RO);
     od.add_u32(0x60FEU, 1U, "Physical outputs", 0U, OdAccess::RW, true, false);
+    od.add_u32(0x60FEU, 2U, "Bit Mask", 0U, OdAccess::RW, true, false);
+    if (auto* out = od.find_entry(0x60FEU, 1U)) {
+        // on_write is pure validation only.  The device shadow command is
+        // changed in on_commit (after SDO ACK queued / PDO commit) or
+        // on_direct_write (programmatic OD setters), so an aborted/rolled-back
+        // write cannot leak a new output command into the next cycle.
+        out->on_write = [](std::span<const uint8_t> data) -> uint32_t {
+            if (data.size() != 4U) return sdo_abort::kDataTypeLengthMismatch;
+            const uint32_t value = proto::read_u32_le(data.data());
+            return (value & ~0x00070000U) == 0U ? 0U : sdo_abort::kValueRangeExceeded;
+        };
+        out->on_commit = [this](std::span<const uint8_t> data) {
+            if (data.size() == 4U) {
+                digital_output_command_ = proto::read_u32_le(data.data());
+            }
+        };
+        out->on_direct_write = [this](std::span<const uint8_t> data) {
+            if (data.size() >= 4U) {
+                digital_output_command_ = proto::read_u32_le(data.data());
+            }
+        };
+    }
+    if (auto* mask = od.find_entry(0x60FEU, 2U)) {
+        // LXM18ME exposes DO1..DO3 at bits 16..18 only.
+        mask->on_write = [](std::span<const uint8_t> data) -> uint32_t {
+            if (data.size() != 4U) return sdo_abort::kDataTypeLengthMismatch;
+            const uint32_t value = proto::read_u32_le(data.data());
+            return (value & ~0x00070000U) == 0U ? 0U : sdo_abort::kValueRangeExceeded;
+        };
+    }
 
     od.add_i32(0x60F4U, 0U, "Following error actual value", 0, OdAccess::RO, false, true);
     od.add_u32(0x60FDU, 0U, "Digital inputs", 0U, OdAccess::RO, false, true);
@@ -362,7 +550,7 @@ uint16_t Cia402ServoDevice::compute_statusword() const noexcept {
             sw |= 0x0400U;  // Bit 10: target reached / standstill in window
         }
     }
-    if (cfg_.enable_soft_limits && cfg_.soft_limit_min < cfg_.soft_limit_max &&
+    if (cfg_.enable_soft_limits && cfg_.soft_limit_min <= cfg_.soft_limit_max &&
         (pos_counts_ <= static_cast<double>(cfg_.soft_limit_min) * compute_position_scale() ||
          pos_counts_ >= static_cast<double>(cfg_.soft_limit_max) * compute_position_scale())) {
         sw |= 0x0800U;  // Bit 11: internal software limit reached
@@ -375,7 +563,21 @@ uint16_t Cia402ServoDevice::compute_statusword() const noexcept {
 
 void Cia402ServoDevice::update_deceleration(double decel_cps2, double dt_sec) {
     if (dt_sec <= 0.0) return;
-    const double max_dv = std::max(1.0, decel_cps2) * dt_sec;
+    double effective_decel = std::max(1.0, decel_cps2);
+    // Torque limits also bound the deceleration/torque available while a stop
+    // ramp is active (manual: 60E0h/60E1h/6072h limit torque in all modes).
+    const double tpos = static_cast<double>(std::min(torque_limit_pos_, max_torque_limit_));
+    const double tneg = static_cast<double>(std::min(torque_limit_neg_, max_torque_limit_));
+    const double apos = std::max(0.0, cfg_.max_acceleration_cps2) *
+                        std::min(1.0, tpos / 1000.0);
+    const double aneg = std::max(0.0, cfg_.max_deceleration_cps2) *
+                        std::min(1.0, tneg / 1000.0);
+    if (vel_cps_ > 0.0) {
+        effective_decel = std::min(effective_decel, aneg);
+    } else if (vel_cps_ < 0.0) {
+        effective_decel = std::min(effective_decel, apos);
+    }
+    const double max_dv = effective_decel * dt_sec;
     if (std::abs(vel_cps_) <= max_dv) {
         vel_cps_ = 0.0;
     } else if (vel_cps_ > 0.0) {
@@ -402,6 +604,27 @@ bool Cia402ServoDevice::finish_stop_with_brake(Cia402State next_state, double dt
     }
     state_ = next_state;
     return true;
+}
+
+bool Cia402ServoDevice::quick_stop_holds_position() const noexcept {
+    // Manual 605Ah: 5/6/7 "保持位置锁定状态" (ramp 6084/609A, ramp 6085,
+    // immediate torque stop respectively).  Options 0/1/2/3 end in the
+    // disabled/free-running state.
+    return quick_stop_option_ == 5 || quick_stop_option_ == 6 || quick_stop_option_ == 7;
+}
+
+bool Cia402ServoDevice::fault_reaction_holds_position() const noexcept {
+    // Manual 605Eh: only the negative codes (-5..-1) keep the drive in the
+    // holding/DB state; the positive codes 0..4 complete in Fault.
+    return fault_reaction_option_ < 0;
+}
+
+void Cia402ServoDevice::step_stop_deceleration(double dt_sec, double decel_cps2, bool immediate) {
+    if (immediate) {
+        vel_cps_ = 0.0;
+    } else {
+        update_deceleration(decel_cps2, dt_sec);
+    }
 }
 
 void Cia402ServoDevice::update_pds_state_machine(uint16_t cw, double dt_sec) {
@@ -464,10 +687,13 @@ void Cia402ServoDevice::update_pds_state_machine(uint16_t cw, double dt_sec) {
             } else if (!bit_quick_stop_n) {
                 state_ = Cia402State::QuickStopActive;
                 brake_engaging_ = false;
-                update_deceleration(cfg_.quick_stop_decel_cps2, dt_sec);
+                const bool immediate = (quick_stop_option_ == 0 ||
+                                        quick_stop_option_ == 3 ||
+                                        quick_stop_option_ == 7);
+                step_stop_deceleration(dt_sec, cfg_.quick_stop_decel_cps2, immediate);
                 if (std::abs(vel_cps_) <= 1e-3) {
                     vel_cps_ = 0.0;
-                    if (quick_stop_option_ != 5 && quick_stop_option_ != 6 && quick_stop_option_ != 7) {
+                    if (!quick_stop_holds_position()) {
                         (void)finish_stop_with_brake(Cia402State::SwitchOnDisabled, dt_sec);
                     }
                 }
@@ -512,20 +738,42 @@ void Cia402ServoDevice::update_pds_state_machine(uint16_t cw, double dt_sec) {
             following_err_timer_ms_ = 0.0;
             brake_engaging_ = false;
         } else {
-            update_deceleration(cfg_.quick_stop_decel_cps2, dt_sec);
+            const bool immediate = (quick_stop_option_ == 0 ||
+                                    quick_stop_option_ == 3 ||
+                                    quick_stop_option_ == 7);
+            step_stop_deceleration(dt_sec, cfg_.quick_stop_decel_cps2, immediate);
             if (std::abs(vel_cps_) <= 1e-3) {
                 vel_cps_ = 0.0;
-                (void)finish_stop_with_brake(Cia402State::SwitchOnDisabled, dt_sec);
+                if (!quick_stop_holds_position()) {
+                    (void)finish_stop_with_brake(Cia402State::SwitchOnDisabled, dt_sec);
+                }
             }
         }
         break;
 
-        case Cia402State::FaultReactionActive:
-            update_deceleration(cfg_.quick_stop_decel_cps2, dt_sec);
+        case Cia402State::FaultReactionActive: {
+            const int16_t option = fault_reaction_option_;
+            const bool immediate = (option == 0 || option == 3 || option == 4 ||
+                                    option == 7 || option == -1 || option == -4 ||
+                                    option == -5);
+            step_stop_deceleration(dt_sec, cfg_.quick_stop_decel_cps2, immediate);
             if (std::abs(vel_cps_) <= 1e-3) {
-                (void)finish_stop_with_brake(Cia402State::Fault, dt_sec);
+                vel_cps_ = 0.0;
+                if (fault_reaction_holds_position()) {
+                    // Stay in FaultReactionActive (option 5/6/7 or DB-holding
+                    // negative code).  A fault-reset edge still permits exit.
+                    if (fault_reset_edge) {
+                        error_code_ = cia402_err::kNoError;
+                        following_error_warning_ = false;
+                        following_err_timer_ms_ = 0.0;
+                        state_ = Cia402State::SwitchOnDisabled;
+                    }
+                } else {
+                    (void)finish_stop_with_brake(Cia402State::Fault, dt_sec);
+                }
             }
             break;
+        }
 
         case Cia402State::Fault:
             vel_cps_ = 0.0;
@@ -543,40 +791,41 @@ void Cia402ServoDevice::update_csp_physics(double motor_target, double scale, do
     if (dt_sec <= 0.0 || brake_engaging_) return;
 
     const double motor_jump_thresh = static_cast<double>(cfg_.enable_jump_threshold) * scale;
-    const double motor_ferr_window = static_cast<double>(cfg_.following_error_window) * scale;
     const double motor_soft_min = static_cast<double>(cfg_.soft_limit_min) * scale;
     const double motor_soft_max = static_cast<double>(cfg_.soft_limit_max) * scale;
+
+    // 60E0h/60E1h (directional) and 6072h (absolute) are in 0.1 % rated
+    // torque.  With the kinematic torque proxy 1000 == max acceleration, they
+    // directly cap the positive/negative acceleration used below.
+    const double torque_pos = static_cast<double>(std::min(torque_limit_pos_, max_torque_limit_));
+    const double torque_neg = static_cast<double>(std::min(torque_limit_neg_, max_torque_limit_));
+    // The torque proxy maps 1000 (100 % of the configured acceleration) to
+    // the rated torque reference.  A limit above 1000 therefore cannot make
+    // the axis accelerate faster than 60C5/60C6; a lower limit scales the
+    // available acceleration proportionally (0 means no motion in that
+    // direction).  Default 3000 leaves 60C5/60C6 as the effective maximum.
+    const double a_pos = std::max(0.0, cfg_.max_acceleration_cps2) *
+                         std::min(1.0, torque_pos / 1000.0);
+    const double a_neg = std::max(0.0, cfg_.max_deceleration_cps2) *
+                         std::min(1.0, torque_neg / 1000.0);
 
     // 1. First-cycle enable jump protection: reject dangerous command step on enable!
     if (just_entered_op_enabled_) {
         const double jump = std::abs(motor_target - pos_counts_);
         if (jump > motor_jump_thresh) {
-            following_error_ = clamp_i32(motor_target - pos_counts_);
+            following_error_ = motor_target - pos_counts_;
             following_error_warning_ = true;
             trigger_fault(cia402_err::kEnableJumpError);
             return;
         }
     }
 
-    // 2. Z-axis / vertical holding brake release delay. The commanded
-    // position error is still monitored while the brake is physically holding
-    // the axis; a release delay must not mask an unsafe motion request.
+    // 2. Z-axis / vertical holding brake release delay.  Following-error
+    // telemetry/timeout is evaluated uniformly after the state machine step,
+    // so this early return must not bypass it.
     if (!brake_released_) {
         brake_timer_ms_ += dt_sec * 1000.0;
         vel_cps_ = 0.0;
-        const double ferr = motor_target - pos_counts_;
-        following_error_ = clamp_i32(ferr);
-        if (cfg_.following_error_window > 0U && std::abs(ferr) > motor_ferr_window) {
-            following_error_warning_ = true;
-            following_err_timer_ms_ += dt_sec * 1000.0;
-            if (following_err_timer_ms_ >= static_cast<double>(cfg_.following_error_timeout_ms)) {
-                trigger_fault(cia402_err::kFollowingError);
-                return;
-            }
-        } else {
-            following_error_warning_ = false;
-            following_err_timer_ms_ = 0.0;
-        }
         if (brake_timer_ms_ >= cfg_.brake_release_ms) {
             brake_released_ = true;
         }
@@ -585,7 +834,7 @@ void Cia402ServoDevice::update_csp_physics(double motor_target, double scale, do
 
     // 3. Soft limits (0x607D, scaled consistently with gear ratio & feed constant)
     double clamped_target = motor_target;
-    if (cfg_.enable_soft_limits && cfg_.soft_limit_min < cfg_.soft_limit_max) {
+    if (cfg_.enable_soft_limits && cfg_.soft_limit_min <= cfg_.soft_limit_max) {
         if (clamped_target < motor_soft_min || clamped_target > motor_soft_max) {
             if (cfg_.fault_on_soft_limit) {
                 trigger_fault(cia402_err::kSoftLimitExceed);
@@ -613,40 +862,36 @@ void Cia402ServoDevice::update_csp_physics(double motor_target, double scale, do
     has_prev_target_ = true;
 
     double v_rel_des = err / dt_sec;
-    const double max_dv = cfg_.max_acceleration_cps2 * dt_sec;
-    const double one_tick_dist = max_dv * dt_sec;
+    // Braking towards a positive error needs negative acceleration (a_neg),
+    // and vice versa.  The exact discrete-time deadbeat stopping curve gives
+    // zero overshoot: d = 0.5*a*dt^2*N*(N+1).
+    const double a_brake = (err >= 0.0) ? a_neg : a_pos;
+    const double max_dv_brake = a_brake * dt_sec;
+    const double one_tick_dist = max_dv_brake * dt_sec;
     if (abs_err > one_tick_dist) {
-        // Exact discrete-time deadbeat stopping curve: d = 0.5*a*dt^2*N*(N+1) -> zero overshoot!
         const double v_brake =
-            std::sqrt(2.0 * cfg_.max_acceleration_cps2 * abs_err + 0.25 * max_dv * max_dv) - 0.5 * max_dv;
+            std::sqrt(2.0 * a_brake * abs_err + 0.25 * max_dv_brake * max_dv_brake) - 0.5 * max_dv_brake;
         v_rel_des = std::clamp(v_rel_des, -v_brake, v_brake);
     }
     const double desired_vel = v_ff + v_rel_des;
     const double lim_vel = std::clamp(desired_vel, -cfg_.max_velocity_cps, cfg_.max_velocity_cps);
-    const double dv = std::clamp(lim_vel - vel_cps_, -max_dv, max_dv);
+    const double dv = std::clamp(lim_vel - vel_cps_, -a_neg * dt_sec, a_pos * dt_sec);
     const double prev_vel = vel_cps_;
     vel_cps_ += dv;
     pos_counts_ += vel_cps_ * dt_sec;
 
-    // Torque proxy (proportional to acceleration in 0.1% rated torque units)
+    // Torque proxy (proportional to acceleration in 0.1% rated torque units),
+    // clamped by 60E0h/60E1h/6072h.  The reference is the matching accel or
+    // decel limit so the proxy reaches exactly the configured percentage.
     const double accel = (vel_cps_ - prev_vel) / dt_sec;
+    const double torque_ref = accel >= 0.0 ? cfg_.max_acceleration_cps2
+                                           : cfg_.max_deceleration_cps2;
     torque_actual_ = static_cast<int16_t>(
-        std::clamp((accel / std::max(1.0, cfg_.max_acceleration_cps2)) * 1000.0, -3000.0, 3000.0));
+        std::clamp((accel / std::max(1.0, torque_ref)) * 1000.0, -torque_neg, torque_pos));
 
-    // 6. Following error calculation against active (clamped) target & window/timeout check (0x60F4 / 0x6065 / 0x6066)
-    const double ferr = clamped_target - pos_counts_;
-    following_error_ = clamp_i32(ferr);
-
-    if (cfg_.following_error_window > 0U && std::abs(ferr) > motor_ferr_window) {
-        following_error_warning_ = true;
-        following_err_timer_ms_ += dt_sec * 1000.0;
-        if (following_err_timer_ms_ >= static_cast<double>(cfg_.following_error_timeout_ms)) {
-            trigger_fault(cia402_err::kFollowingError);
-        }
-    } else {
-        following_error_warning_ = false;
-        following_err_timer_ms_ = 0.0;
-    }
+    // Following error telemetry/warning/timeout is evaluated uniformly every
+    // cycle in on_cycle_step(), including brake hold, QuickStop, FaultReaction
+    // and non-OP paths.
 }
 
 void Cia402ServoDevice::on_cycle_step(double dt_sec, DeviceContext& ctx) {
@@ -656,9 +901,26 @@ void Cia402ServoDevice::on_cycle_step(double dt_sec, DeviceContext& ctx) {
     if (al_state_ == AlState::Op && !ctx.rx_pdo.empty()) {
         ctx.od->unpack_rx_pdo(ctx.rx_pdo);
     }
+    // A rejected cyclic write never applied its candidate value.  Remember
+    // the latched validation failure and turn it into a visible CiA 402
+    // fault after this cycle's state-machine step (exactly like an invalid
+    // SDO-configured mode); silently keeping the old value is not acceptable.
+    bool pdo_write_rejected = false;
+    if (auto failure = ctx.od->take_pdo_write_failure()) {
+        last_pdo_reject_abort_ = failure->abort_code;
+        pdo_write_rejected = true;
+    }
 
     // Sync live configurable parameters from OD (allows live SDO tuning!)
-    quick_stop_option_ = ctx.od->get_i16(0x605AU, 0U);
+    const int16_t quick_option_od = ctx.od->get_i16(0x605AU, 0U);
+    const int16_t fault_option_od = ctx.od->get_i16(0x605EU, 0U);
+    const bool invalid_quick_option = !allowed_quick_stop_option(quick_option_od);
+    const bool invalid_fault_option = !allowed_fault_reaction_option(fault_option_od);
+    const bool invalid_options = invalid_quick_option || invalid_fault_option;
+    // Direct OD injection bypasses on_write; never execute an unsupported
+    // branch.  Use safe option-2 semantics for this cycle and raise 0x6320.
+    quick_stop_option_ = invalid_quick_option ? 2 : quick_option_od;
+    fault_reaction_option_ = invalid_fault_option ? 2 : fault_option_od;
     cfg_.following_error_window = ctx.od->get_u32(0x6065U, 0U);
     cfg_.following_error_timeout_ms = ctx.od->get_u16(0x6066U, 0U);
     cfg_.soft_limit_min = ctx.od->get_i32(0x607DU, 1U);
@@ -667,10 +929,27 @@ void Cia402ServoDevice::on_cycle_step(double dt_sec, DeviceContext& ctx) {
     cfg_.gear_shaft_revs = std::max<uint32_t>(1U, ctx.od->get_u32(0x6091U, 2U));
     const double scale = compute_position_scale();
 
+    auto read_u16_or = [&ctx](uint16_t idx, uint16_t fallback) -> uint16_t {
+        if (ctx.od->find_entry(idx, 0U) == nullptr) return fallback;
+        return ctx.od->get_u16(idx, 0U);
+    };
+    torque_limit_pos_ = read_u16_or(0x60E0U, 3000U);
+    torque_limit_neg_ = read_u16_or(0x60E1U, 3000U);
+    max_torque_limit_ = read_u16_or(0x6072U, 3000U);
+
     const uint32_t max_vel_od = ctx.od->get_u32(0x607FU, 0U);
     cfg_.max_velocity_cps = static_cast<double>(max_vel_od) * scale;
+    // 60C5h/60C6h are profile-mode (PP/PV/HM) acceleration/deceleration
+    // limits in the manual; CSP is driven by the device configuration
+    // (YAML) max_acceleration_cps2/max_deceleration_cps2 scaled by 6091h.
+    // The two objects remain available as compatible OD entries for future
+    // profile modes but must not silently cap CSP motion.
+    cfg_.max_acceleration_cps2 = std::max(0.0, initial_cfg_.max_acceleration_cps2) * scale;
+    cfg_.max_deceleration_cps2 = std::max(0.0, initial_cfg_.max_deceleration_cps2) * scale;
     const uint32_t qstop_od = ctx.od->get_u32(0x6085U, 0U);
     cfg_.quick_stop_decel_cps2 = static_cast<double>(qstop_od) * scale;
+
+    update_digital_outputs(*ctx.od);
 
     const uint16_t cw = ctx.od->get_u16(0x6040U, 0U);
     const int8_t req_mode = ctx.od->get_i8(0x6060U, 0U);
@@ -690,27 +969,56 @@ void Cia402ServoDevice::on_cycle_step(double dt_sec, DeviceContext& ctx) {
         // 0x6085 deceleration instead of an unphysical instantaneous stop.
         const bool invalid_mode = (req_mode != 8);
         const bool invalid_soft_limits = cfg_.enable_soft_limits &&
-                                         (cfg_.soft_limit_min >= cfg_.soft_limit_max);
+                                         (cfg_.soft_limit_min > cfg_.soft_limit_max);
         const bool invalid_decel = (qstop_od == 0U);
         update_pds_state_machine(cw, dt_sec);
         if (invalid_mode) {
             trigger_fault(cia402_err::kParameterIncompatible);
-        } else if (invalid_soft_limits || invalid_decel) {
+        } else if (invalid_soft_limits || invalid_decel || invalid_options) {
             trigger_fault(cia402_err::kParameterIncompatible);
         } else if (state_ == Cia402State::OperationEnabled && mode_display_ == 8) {
             update_csp_physics(motor_target, scale, dt_sec);
         }
-    } else if (state_ == Cia402State::FaultReactionActive || state_ == Cia402State::QuickStopActive) {
-        update_deceleration(cfg_.quick_stop_decel_cps2, dt_sec);
-        if (std::abs(vel_cps_) <= 1e-3) {
-            const Cia402State next = (state_ == Cia402State::FaultReactionActive)
-                                         ? Cia402State::Fault
-                                         : Cia402State::SwitchOnDisabled;
-            (void)finish_stop_with_brake(next, dt_sec);
+    } else if (state_ == Cia402State::FaultReactionActive ||
+               state_ == Cia402State::QuickStopActive) {
+        if (state_ == Cia402State::FaultReactionActive) {
+            const bool immediate = (fault_reaction_option_ == 0 ||
+                                    fault_reaction_option_ == 3 ||
+                                    fault_reaction_option_ == 4 ||
+                                    fault_reaction_option_ == 7 ||
+                                    fault_reaction_option_ == -1 ||
+                                    fault_reaction_option_ == -4 ||
+                                    fault_reaction_option_ == -5);
+            step_stop_deceleration(dt_sec, cfg_.quick_stop_decel_cps2, immediate);
+            if (std::abs(vel_cps_) <= 1e-3) {
+                vel_cps_ = 0.0;
+                if (!fault_reaction_holds_position()) {
+                    (void)finish_stop_with_brake(Cia402State::Fault, dt_sec);
+                }
+            }
+        } else {
+            const bool immediate = (quick_stop_option_ == 0 ||
+                                    quick_stop_option_ == 3 ||
+                                    quick_stop_option_ == 7);
+            step_stop_deceleration(dt_sec, cfg_.quick_stop_decel_cps2, immediate);
+            if (std::abs(vel_cps_) <= 1e-3) {
+                vel_cps_ = 0.0;
+                if (!quick_stop_holds_position()) {
+                    (void)finish_stop_with_brake(Cia402State::SwitchOnDisabled, dt_sec);
+                }
+            }
         }
     }
 
-    // 3. Update digital inputs (0x60FD: bit 0 = neg hw limit, bit 1 = pos hw limit, bit 2 = home)
+    if (pdo_write_rejected || invalid_options) {
+        trigger_fault(cia402_err::kParameterIncompatible);
+    }
+
+    // 3. Touch probe capture (60B8h..60BDh/60D5h..60D8h).  Runs every cycle so
+    // injected DI4/DI5 edges are deterministic and independent of a real DI.
+    update_touch_probes(*ctx.od);
+
+    // 4. Update digital inputs (0x60FD: bit 0 = neg hw limit, bit 1 = pos hw limit, bit 2 = home)
     uint32_t din = 0U;
     const double motor_hw_neg = static_cast<double>(cfg_.hw_limit_neg) * scale;
     const double motor_hw_pos = static_cast<double>(cfg_.hw_limit_pos) * scale;
@@ -725,7 +1033,19 @@ void Cia402ServoDevice::on_cycle_step(double dt_sec, DeviceContext& ctx) {
     }
     digital_inputs_ = din;
 
-    // 4. Write updated telemetry back into Object Dictionary & pack TxPDO (SM3)
+    // 5. Following-error telemetry and bit 13 are recomputed on EVERY cycle
+    // path (OperationEnabled, brake hold, QuickStop, FaultReaction, disabled
+    // and non-OP), never left stale from an earlier CSP cycle.
+    double monitored_target = motor_target;
+    if (cfg_.enable_soft_limits && cfg_.soft_limit_min <= cfg_.soft_limit_max) {
+        monitored_target = std::clamp(monitored_target,
+                                      static_cast<double>(cfg_.soft_limit_min) * scale,
+                                      static_cast<double>(cfg_.soft_limit_max) * scale);
+    }
+    update_following_error_telemetry(monitored_target, scale, dt_sec,
+                                     state_ == Cia402State::OperationEnabled);
+
+    // 6. Write updated telemetry back into Object Dictionary & pack TxPDO (SM3)
     statusword_ = compute_statusword();
     const int32_t user_pos = actual_position();
     const int32_t user_vel = actual_velocity();
@@ -747,6 +1067,141 @@ void Cia402ServoDevice::on_cycle_step(double dt_sec, DeviceContext& ctx) {
     }
 }
 
+void Cia402ServoDevice::update_digital_outputs(CoeObjectDict& od) {
+    auto* sub1 = od.find_entry(0x60FEU, 1U);
+    const auto* sub2 = od.find_entry(0x60FEU, 2U);
+    uint32_t mask = 0U;
+    if (sub2 != nullptr && sub2->data.size() >= 4U) {
+        mask = proto::read_u32_le(sub2->data.data());
+    }
+    // digital_output_command_ is captured by the on_commit/on_direct_write
+    // hooks; no read-back comparison is involved.  Only DO1..DO3 (bits
+    // 16..18, manual) selected by the 60FE:2 bit mask are driven.
+    physical_outputs_ = digital_output_command_ & mask & 0x00070000U;
+    digital_output_readback_ = physical_outputs_;
+    if (sub1 != nullptr && sub1->data.size() >= 4U) {
+        proto::write_u32_le(sub1->data.data(), physical_outputs_);
+    }
+}
+
+void Cia402ServoDevice::update_touch_probes(CoeObjectDict& od) {
+    uint16_t function = od.get_u16(0x60B8U, 0U);
+    uint16_t status = touch_probe_status_;
+
+    // Re-enabling a probe clears its "edge stored" flags (CiA 402 60B9h).
+    if ((function & 0x0001U) != 0U && (touch_probe_previous_function_ & 0x0001U) == 0U) {
+        status = static_cast<uint16_t>(status & ~0x0006U);
+    }
+    if ((function & 0x0010U) != 0U && (touch_probe_previous_function_ & 0x0010U) == 0U) {
+        status = static_cast<uint16_t>(status & ~0x0600U);
+    }
+
+    // Process pending injected edges.  Index: 0=p1 rising, 1=p1 falling,
+    // 2=p2 rising, 3=p2 falling (same layout as 60BA/BB/BC/BD and 60D5..D8).
+    for (uint8_t slot = 0U; slot < 4U; ++slot) {
+        const uint8_t bit = static_cast<uint8_t>(1U << slot);
+        if ((touch_probe_pending_edges_ & bit) == 0U) continue;
+        const bool probe2 = (slot >= 2U);
+        const bool rising = (slot == 0U || slot == 2U);
+        const uint16_t enable_bit = probe2 ? 0x0010U : 0x0001U;
+        const uint16_t continuous_bit = probe2 ? 0x0020U : 0x0002U;
+        const uint16_t edge_bit = rising ? (probe2 ? 0x0040U : 0x0004U)
+                                         : (probe2 ? 0x0080U : 0x0008U);
+        if ((function & enable_bit) == 0U || (function & edge_bit) == 0U) continue;
+
+        touch_probe_positions_[slot] = actual_position();
+        touch_probe_counters_[slot] = static_cast<uint16_t>(touch_probe_counters_[slot] + 1U);
+        const uint16_t stored_bit = probe2 ? (rising ? 0x0200U : 0x0400U)
+                                            : (rising ? 0x0002U : 0x0004U);
+        status = static_cast<uint16_t>(status | stored_bit);
+
+        if ((function & continuous_bit) == 0U) {
+            // One-shot probe: the drive clears the enable bit after capture.
+            function = static_cast<uint16_t>(function & ~enable_bit);
+            od.set_u16(0x60B8U, 0U, function);
+        }
+    }
+    touch_probe_pending_edges_ = 0U;
+
+    status = static_cast<uint16_t>(status & ~(0x0001U | 0x0100U));
+    if ((function & 0x0001U) != 0U) status = static_cast<uint16_t>(status | 0x0001U);
+    if ((function & 0x0010U) != 0U) status = static_cast<uint16_t>(status | 0x0100U);
+    touch_probe_status_ = status;
+    touch_probe_previous_function_ = function;
+
+    od.set_u16(0x60B9U, 0U, status);
+    od.set_i32(0x60BAU, 0U, touch_probe_positions_[0]);
+    od.set_i32(0x60BBU, 0U, touch_probe_positions_[1]);
+    od.set_i32(0x60BCU, 0U, touch_probe_positions_[2]);
+    od.set_i32(0x60BDU, 0U, touch_probe_positions_[3]);
+    od.set_u16(0x60D5U, 0U, touch_probe_counters_[0]);
+    od.set_u16(0x60D6U, 0U, touch_probe_counters_[1]);
+    od.set_u16(0x60D7U, 0U, touch_probe_counters_[2]);
+    od.set_u16(0x60D8U, 0U, touch_probe_counters_[3]);
+}
+
+void Cia402ServoDevice::update_following_error_telemetry(double target_counts,
+                                                         double scale,
+                                                         double dt_sec,
+                                                         bool monitor_timeout) {
+    const double ferr = target_counts - pos_counts_;
+    following_error_ = ferr;
+    const double window = static_cast<double>(cfg_.following_error_window) * scale;
+    const bool over = cfg_.following_error_window > 0U && std::abs(ferr) > window;
+    if (over) {
+        following_error_warning_ = true;
+        if (monitor_timeout) {
+            following_err_timer_ms_ += std::max(0.0, dt_sec) * 1000.0;
+            if (following_err_timer_ms_ >= static_cast<double>(cfg_.following_error_timeout_ms)) {
+                trigger_fault(cia402_err::kFollowingError);
+            }
+        } else {
+            following_err_timer_ms_ = 0.0;
+        }
+    } else {
+        following_error_warning_ = false;
+        following_err_timer_ms_ = 0.0;
+    }
+}
+
+void Cia402ServoDevice::inject_touch_probe_edge(uint8_t probe_number, bool rising) {
+    if (probe_number < 1U || probe_number > 2U) return;
+    const uint8_t slot = static_cast<uint8_t>((probe_number - 1U) * 2U + (rising ? 0U : 1U));
+    touch_probe_pending_edges_ = static_cast<uint8_t>(touch_probe_pending_edges_ | (1U << slot));
+}
+
+void Cia402ServoDevice::set_touch_probe_input(uint8_t probe_number, bool active_level) {
+    if (probe_number < 1U || probe_number > 2U) return;
+    const uint8_t bit = static_cast<uint8_t>(1U << (probe_number - 1U));
+    const bool previous = (touch_probe_input_levels_ & bit) != 0U;
+    if (active_level) {
+        touch_probe_input_levels_ = static_cast<uint8_t>(touch_probe_input_levels_ | bit);
+    } else {
+        touch_probe_input_levels_ = static_cast<uint8_t>(touch_probe_input_levels_ & ~bit);
+    }
+    if (previous != active_level) {
+        inject_touch_probe_edge(probe_number, active_level);
+    }
+}
+
+bool Cia402ServoDevice::set_digital_input_level(uint8_t di_number, bool active_level) {
+    if (di_number == 4U) {
+        set_touch_probe_input(1U, active_level);
+        return true;
+    }
+    if (di_number == 5U) {
+        set_touch_probe_input(2U, active_level);
+        return true;
+    }
+    return false;
+}
+
+uint16_t Cia402ServoDevice::touch_probe_counter(uint8_t probe_number, bool rising) const noexcept {
+    if (probe_number < 1U || probe_number > 2U) return 0U;
+    const std::size_t slot = static_cast<std::size_t>((probe_number - 1U) * 2U + (rising ? 0U : 1U));
+    return touch_probe_counters_[slot];
+}
+
 std::string Cia402ServoDevice::inspect_state_json() const {
     std::ostringstream oss;
     oss << "{"
@@ -758,6 +1213,8 @@ std::string Cia402ServoDevice::inspect_state_json() const {
         << "\"velocity\":" << actual_velocity() << ","
         << "\"following_error\":" << following_error() << ","
         << "\"digital_inputs\":" << digital_inputs_ << ","
+        << "\"digital_outputs\":" << physical_outputs_ << ","
+        << "\"touch_probe_status\":" << touch_probe_status_ << ","
         << "\"brake_released\":" << (brake_released_ ? "true" : "false")
         << "}";
     return oss.str();

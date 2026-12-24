@@ -7,6 +7,10 @@ set(SIMUCAT_UNIT_TESTS
     test_transport_and_e2e
     test_hardening
     test_release_gates
+    test_config_hardening
+    test_coe_servo_hardening
+    test_transport_hardening
+    test_esc_hardening
 )
 
 foreach(test_name ${SIMUCAT_UNIT_TESTS})

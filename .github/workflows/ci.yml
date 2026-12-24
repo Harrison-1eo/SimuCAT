@@ -10,7 +10,7 @@ permissions:
 jobs:
   linux-unit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       # actions/checkout v4.2.2, pinned to an immutable commit.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -30,19 +30,64 @@ jobs:
             -DSIMUCAT_BUILD_TESTS=ON -DSIMUCAT_ENABLE_ASAN=ON
           cmake --build build/asan -j4
           ctest --test-dir build/asan --output-on-failure
+      - name: Makefile ASan/UBSan gate (fail on recovery-enabled UB)
+        run: make -j4 check-asan
       - name: Install, package and downstream consumer smoke test
         run: |
-          cmake --install build/linux-release --prefix "$PWD/build/stage"
+          set -euo pipefail
+          STAGE="$PWD/build/stage"
+          cmake --install build/linux-release --prefix "$STAGE"
           cmake -S tests/integration/install_consumer -B build/consumer \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/build/stage"
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$STAGE"
           cmake --build build/consumer
           ./build/consumer/simucat-consumer
-          "$PWD/build/stage/bin/simucat" demo-lexium3 --cycles 50
-          (cd build/linux-release && cpack -G TGZ)
 
+          # Do not run from the repository root: a cwd-first data lookup would
+          # hide a broken installed data path.  The downstream consumer above
+          # intentionally does not set C++20 and proves the exported feature.
+          RUN_DIR="$(mktemp -d)"
+          (cd "$RUN_DIR" && env -u SIMUCAT_TOPOLOGY "$STAGE/bin/simucat" demo-lexium3 --cycles 50)
+
+          (cd build/linux-release && cpack -G TGZ)
+          TGZ="$(find build/linux-release -maxdepth 1 -name 'simucat-*.tar.gz' -print -quit)"
+          test -n "$TGZ"
+          tar -tzf "$TGZ" | grep -q '^simucat-.*/bin/simucat$'
+          tar -tzf "$TGZ" | grep -q 'devices/topologies/lexium18me_3axis_csp.yaml$'
+          tar -tzf "$TGZ" | grep -q 'include/simucat/proto/ecat_frame.hpp$'
+          tar -tzf "$TGZ" | grep -q 'README.md$'
+          tar -tzf "$TGZ" | grep -q 'LICENSE$'
+          tar -tzf "$TGZ" | grep -q 'hardware-verification.md$'
+
+          UNPACK_DIR="$(mktemp -d)"
+          tar -xzf "$TGZ" -C "$UNPACK_DIR"
+          BIN="$(find "$UNPACK_DIR" -path '*/bin/simucat' -type f -print -quit)"
+          test -n "$BIN"
+          (cd "$RUN_DIR" && env -u SIMUCAT_TOPOLOGY "$BIN" demo-lexium3 --cycles 50)
+
+  macos-unit:
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: CMake debug build and tests
+        run: |
+          cmake --preset macos-debug
+          cmake --build --preset macos-debug -j4
+          ctest --preset macos-debug --output-on-failure
+      - name: Offline Makefile checks
+        run: make -j4 check-local
+      - name: Relocated install and default data lookup
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/build/macos-stage"
+          cmake --install build/macos-debug --prefix "$STAGE"
+          RUN_DIR="$(mktemp -d)"
+          (cd "$RUN_DIR" && env -u SIMUCAT_TOPOLOGY "$STAGE/bin/simucat" demo-lexium3 --cycles 50)
   linux-l3-soem:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       # actions/checkout v4.2.2, pinned to an immutable commit.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683

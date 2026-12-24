@@ -37,6 +37,8 @@ struct SiiCompileResult {
 struct SiiParsedPdo {
     uint16_t index = 0;
     uint8_t sync_manager = 0;
+    uint16_t flags = 0;  // bit0 Mandatory, bit1 Default, bit4 Fixed
+    bool pdo_default = false;
     std::string name;
     struct Entry {
         uint16_t index = 0;

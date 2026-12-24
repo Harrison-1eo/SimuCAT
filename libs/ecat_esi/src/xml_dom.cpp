@@ -47,6 +47,59 @@ bool is_xml_char(uint32_t cp) noexcept {
            (cp >= 0x10000U && cp <= 0x10FFFFU);
 }
 
+// XML processors must reject malformed UTF-8 instead of interpreting each
+// high byte as an opaque identifier character. This covers overlong forms,
+// surrogate encodings, out-of-range scalars and truncated sequences.
+bool validate_utf8_xml(std::string_view input, std::string& error) {
+    std::size_t i = 0U;
+    while (i < input.size()) {
+        const unsigned char lead = static_cast<unsigned char>(input[i]);
+        uint32_t cp = 0U;
+        std::size_t continuation = 0U;
+        uint32_t minimum = 0U;
+        if (lead < 0x80U) {
+            cp = lead;
+        } else if (lead >= 0xC2U && lead <= 0xDFU) {
+            cp = lead & 0x1FU;
+            continuation = 1U;
+            minimum = 0x80U;
+        } else if (lead >= 0xE0U && lead <= 0xEFU) {
+            cp = lead & 0x0FU;
+            continuation = 2U;
+            minimum = 0x800U;
+        } else if (lead >= 0xF0U && lead <= 0xF4U) {
+            cp = lead & 0x07U;
+            continuation = 3U;
+            minimum = 0x10000U;
+        } else {
+            error = "XML input contains an invalid UTF-8 lead byte";
+            return false;
+        }
+        if (i + continuation >= input.size()) {
+            error = "XML input contains a truncated UTF-8 sequence";
+            return false;
+        }
+        for (std::size_t k = 1U; k <= continuation; ++k) {
+            const unsigned char next = static_cast<unsigned char>(input[i + k]);
+            if ((next & 0xC0U) != 0x80U) {
+                error = "XML input contains an invalid UTF-8 continuation byte";
+                return false;
+            }
+            cp = (cp << 6U) | (next & 0x3FU);
+        }
+        if (cp < minimum || cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+            error = "XML input contains an overlong or invalid UTF-8 sequence";
+            return false;
+        }
+        if (!is_xml_char(cp)) {
+            error = "XML input contains an illegal XML character";
+            return false;
+        }
+        i += continuation + 1U;
+    }
+    return true;
+}
+
 std::optional<std::string> unescape_xml(std::string_view input) {
     std::string out;
     out.reserve(input.size());
@@ -117,7 +170,15 @@ public:
             static_cast<unsigned char>(src_[2]) == 0xBFU) {
             pos_ = 3;
         }
-        skip_misc();
+        // An XML declaration is only legal immediately after the optional BOM.
+        // Consume a leading PI in declaration position; all later skip_pi()
+        // calls reject a target named "xml".
+        if (starts_with("<?")) {
+            if (!skip_pi(&error, true)) return false;
+        }
+        if (!skip_misc_before_root(error)) {
+            return false;
+        }
         if (eof()) {
             error = "Empty XML document";
             return false;
@@ -125,7 +186,9 @@ public:
         if (!parse_element(root, error, 0)) {
             return false;
         }
-        skip_misc();
+        if (!skip_misc_after_root(error)) {
+            return false;
+        }
         if (!eof()) {
             error = "Unexpected trailing data after the XML root element";
             return false;
@@ -152,52 +215,185 @@ private:
         return pos_ != start;
     }
 
-    bool skip_comment() noexcept {
+    bool skip_comment(std::string* error = nullptr) {
         if (!starts_with("<!--")) return false;
-        const std::size_t end = src_.find("-->", pos_ + 4);
-        if (end == std::string_view::npos) return false;
-        pos_ = end + 3;
+        const std::size_t end = src_.find("-->", pos_ + 4U);
+        if (end == std::string_view::npos) {
+            if (error != nullptr) *error = "Unterminated XML comment";
+            return false;
+        }
+        const std::string_view body = src_.substr(pos_ + 4U, end - (pos_ + 4U));
+        if (body.find("--") != std::string_view::npos ||
+            (!body.empty() && body.back() == '-')) {
+            if (error != nullptr) *error = "XML comment contains an illegal '--' sequence";
+            return false;
+        }
+        pos_ = end + 3U;
         return true;
     }
 
-    bool skip_pi() noexcept {
+    bool pi_target_is_xml() const noexcept {
+        std::size_t i = pos_ + 2U;
+        const std::size_t start = i;
+        while (i < src_.size() && is_name_char(src_[i])) ++i;
+        const std::string_view target = src_.substr(start, i - start);
+        if (target.size() != 3U) return false;
+        return std::tolower(static_cast<unsigned char>(target[0])) == 'x' &&
+               std::tolower(static_cast<unsigned char>(target[1])) == 'm' &&
+               std::tolower(static_cast<unsigned char>(target[2])) == 'l';
+    }
+
+    bool skip_pi(std::string* error = nullptr, bool allow_xml_declaration = false) {
         if (!starts_with("<?")) return false;
-        const std::size_t end = src_.find("?>", pos_ + 2);
-        if (end == std::string_view::npos) return false;
-        pos_ = end + 2;
+        if (pi_target_is_xml() && !allow_xml_declaration) {
+            if (error != nullptr) {
+                *error = "XML declaration is only allowed at the start of the document";
+            }
+            return false;
+        }
+        const std::size_t end = src_.find("?>", pos_ + 2U);
+        if (end == std::string_view::npos) {
+            if (error != nullptr) *error = "Unterminated XML processing instruction";
+            return false;
+        }
+        pos_ = end + 2U;
         return true;
     }
 
-    bool skip_doctype() noexcept {
+    bool skip_doctype(std::string* error = nullptr) {
         if (!starts_with("<!DOCTYPE")) return false;
-        const std::size_t start = pos_;
-        int depth = 0;
-        bool closed = false;
-        while (!eof()) {
-            if (src_[pos_] == '<') ++depth;
-            else if (src_[pos_] == '>') {
-                --depth;
-                ++pos_;
-                if (depth <= 0) { closed = true; break; }
+        if (seen_doctype_) {
+            if (error != nullptr) *error = "Duplicate DOCTYPE declaration";
+            return false;
+        }
+        std::size_t i = pos_ + 9U;
+        const auto is_doc_whitespace = [](char c) {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        };
+        if (i >= src_.size() || !is_doc_whitespace(src_[i])) {
+            if (error != nullptr) *error = "DOCTYPE declaration is missing a root name";
+            return false;
+        }
+        while (i < src_.size() && is_doc_whitespace(src_[i])) ++i;
+        if (i >= src_.size() || !is_name_start_char(src_[i])) {
+            if (error != nullptr) *error = "DOCTYPE declaration is missing a root name";
+            return false;
+        }
+        while (i < src_.size() && is_name_char(src_[i])) ++i;
+        if (i < src_.size() && !is_doc_whitespace(src_[i]) &&
+            src_[i] != '[' && src_[i] != '>') {
+            if (error != nullptr) *error = "Invalid DOCTYPE declaration name";
+            return false;
+        }
+        bool in_quote = false;
+        char quote = '\0';
+        int bracket_depth = 0;
+        for (; i < src_.size(); ++i) {
+            const char c = src_[i];
+            if (in_quote) {
+                if (c == quote) in_quote = false;
                 continue;
             }
-            ++pos_;
+            if (c == '"' || c == '\'') {
+                in_quote = true;
+                quote = c;
+            } else if (c == '[') {
+                ++bracket_depth;
+            } else if (c == ']' && bracket_depth > 0) {
+                --bracket_depth;
+            } else if (c == '>' && bracket_depth == 0) {
+                pos_ = i + 1U;
+                seen_doctype_ = true;
+                return true;
+            }
         }
-        if (!closed) {
-            pos_ = start;
+        if (error != nullptr) *error = "Unterminated DOCTYPE declaration";
+        return false;
+    }
+
+    bool skip_misc_before_root(std::string& error) {
+        while (!eof()) {
+            skip_ws();
+            if (starts_with("<!--")) {
+                if (!skip_comment(&error)) return false;
+                continue;
+            }
+            if (starts_with("<?")) {
+                if (!skip_pi(&error)) return false;
+                continue;
+            }
+            if (starts_with("<!DOCTYPE")) {
+                if (!skip_doctype(&error)) return false;
+                continue;
+            }
+            break;
+        }
+        return true;
+    }
+
+    bool skip_misc_after_root(std::string& error) {
+        while (!eof()) {
+            skip_ws();
+            if (starts_with("<!--")) {
+                if (!skip_comment(&error)) return false;
+                continue;
+            }
+            if (starts_with("<?")) {
+                if (!skip_pi(&error)) return false;
+                continue;
+            }
+            if (starts_with("<!DOCTYPE")) {
+                error = "DOCTYPE declaration is only allowed before the root element";
+                return false;
+            }
+            break;
+        }
+        return true;
+    }
+
+    bool prefix_declared(std::string_view prefix) const noexcept {
+        if (prefix == "xml") return true;
+        for (std::size_t i = namespaces_.size(); i > 0U; --i) {
+            if (namespaces_[i - 1U].first == prefix) return true;
+        }
+        return false;
+    }
+
+    bool check_qname(std::string_view qname, std::string& error, bool is_element) const {
+        const std::size_t colon = qname.find(':');
+        if (colon == std::string_view::npos) return true;
+        if (colon == 0U || colon + 1U == qname.size() ||
+            qname.find(':', colon + 1U) != std::string_view::npos) {
+            error = "Invalid namespace-qualified name '" + std::string(qname) + "'";
+            return false;
+        }
+        const std::string_view prefix = qname.substr(0, colon);
+        if (!prefix_declared(prefix)) {
+            error = "Undeclared namespace prefix '" + std::string(prefix) + "' on " +
+                    (is_element ? "element <" : "attribute '") + std::string(qname) +
+                    (is_element ? ">" : "'");
             return false;
         }
         return true;
     }
 
-    void skip_misc() noexcept {
-        while (!eof()) {
-            skip_ws();
-            if (skip_comment() || skip_pi() || skip_doctype()) {
-                continue;
+    bool apply_element_namespaces(const XmlNode& node, std::string& error) {
+        for (const auto& [name, value] : node.attributes) {
+            if (!name.starts_with("xmlns:")) continue;
+            const std::string_view prefix(name.data() + 6U, name.size() - 6U);
+            if (prefix.empty() || prefix == "xmlns" || prefix.find(':') != std::string_view::npos) {
+                error = "Invalid namespace declaration '" + name + "'";
+                return false;
             }
-            break;
+            namespaces_.emplace_back(std::string(prefix), value);
         }
+        if (!check_qname(node.name, error, true)) return false;
+        for (const auto& [name, value] : node.attributes) {
+            static_cast<void>(value);
+            if (name == "xmlns" || name.starts_with("xmlns:")) continue;
+            if (!check_qname(name, error, false)) return false;
+        }
+        return true;
     }
 
     static bool is_name_char(char c) noexcept {
@@ -237,13 +433,16 @@ private:
             error = "Invalid XML tag name at offset " + std::to_string(pos_);
             return false;
         }
+        const std::size_t namespace_mark = namespaces_.size();
+        bool self_closing = false;
 
         // Parse attributes
         while (!eof()) {
             const bool had_ws = skip_ws();
             if (starts_with("/>")) {
                 pos_ += 2;
-                return true;
+                self_closing = true;
+                break;
             }
             if (peek() == '>') {
                 ++pos_;
@@ -296,6 +495,14 @@ private:
             ++pos_;  // consume closing quote
         }
 
+        if (!apply_element_namespaces(node, error)) {
+            return false;
+        }
+        if (self_closing) {
+            namespaces_.resize(namespace_mark);
+            return true;
+        }
+
         // Parse element body until matching </name>
         while (!eof()) {
             if (starts_with("</")) {
@@ -311,11 +518,13 @@ private:
                     error = "Mismatched closing tag: expected </" + node.name + ">, got </" + close_name + ">";
                     return false;
                 }
+                namespaces_.resize(namespace_mark);
                 return true;
             }
             if (starts_with("<!--")) {
-                if (!skip_comment()) {
-                    error = "Unterminated XML comment";
+                std::string comment_error;
+                if (!skip_comment(&comment_error)) {
+                    error = comment_error;
                     return false;
                 }
                 continue;
@@ -332,8 +541,7 @@ private:
                 continue;
             }
             if (starts_with("<?")) {
-                if (!skip_pi()) {
-                    error = "Unterminated XML processing instruction";
+                if (!skip_pi(&error)) {
                     return false;
                 }
                 continue;
@@ -351,7 +559,12 @@ private:
             while (!eof() && src_[pos_] != '<') {
                 ++pos_;
             }
-            auto decoded = unescape_xml(src_.substr(txt_start, pos_ - txt_start));
+            const std::string_view raw_text = src_.substr(txt_start, pos_ - txt_start);
+            if (raw_text.find("]]>") != std::string_view::npos) {
+                error = "']]>' is not allowed in XML character data";
+                return false;
+            }
+            auto decoded = unescape_xml(raw_text);
             if (!decoded.has_value()) {
                 error = "Invalid entity or character reference in text";
                 return false;
@@ -366,6 +579,8 @@ private:
     std::string_view src_;
     std::size_t pos_ = 0;
     std::size_t node_count_ = 0;
+    bool seen_doctype_ = false;
+    std::vector<std::pair<std::string, std::string>> namespaces_;
 };
 
 }  // namespace
@@ -406,6 +621,10 @@ XmlParseResult XmlParser::parse_string(std::string_view xml) {
     XmlParseResult res;
     if (xml.size() > kMaxXmlBytes) {
         res.error = "XML input exceeds the 8 MiB limit";
+        return res;
+    }
+    if (std::string utf8_error; !validate_utf8_xml(xml, utf8_error)) {
+        res.error = utf8_error;
         return res;
     }
     for (char c : xml) {

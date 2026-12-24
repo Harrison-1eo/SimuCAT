@@ -58,10 +58,12 @@ TEST_CASE("ESC AL State Machine, error handling, alias, and SII controller") {
     CHECK(master.request_al_state(0x1001U, sim::AlState::PreOp));
     CHECK(master.request_al_state(0x1001U, sim::AlState::SafeOp));
 
-    // Entering OP without DC SYNC0 must fail with AL Status Code 0x0032 (PLL Error)
+    // Entering OP without a DC SYNC cycle time must fail with the ETG code
+    // 0x0035 "Invalid DC SYNC cycle time" (not 0x001A Synchronization error).
     CHECK(!master.request_al_state(0x1001U, sim::AlState::Op));
     CHECK_EQ(*master.read_al_status(0x1001U), 0x0014U);  // SAFEOP | ERROR
-    CHECK_EQ(*master.read_al_status_code(0x1001U), sim::al_status::kPllError);
+    CHECK_EQ(*master.read_al_status_code(0x1001U), 0x0035U);
+    CHECK_EQ(*master.read_al_status_code(0x1001U), sim::al_status::kDcInvalidSyncCycleTime);
 
     // Ack error, enable DC SYNC0, then enter OP cleanly
     CHECK(master.request_al_state(0x1001U, sim::AlState::SafeOp, true));
@@ -174,6 +176,8 @@ TEST_CASE("Process Data Watchdog expires in OP and falls back to SAFEOP with 0x0
     CHECK(master.request_al_state(0x1001U, sim::AlState::PreOp));
     CHECK(master.request_al_state(0x1001U, sim::AlState::SafeOp));
     CHECK(master.request_al_state(0x1001U, sim::AlState::Op));
+    // PD watchdog status is the 16-bit 0x0440 register, bit0 = PD OK.
+    CHECK_EQ(node.esc.read_u16(0x0440U), 0x0001U);
 
     // Keep alive at +10ms via SM2 write -> stays in OP
     clock.advance_ns(10'000'000ULL);
@@ -190,6 +194,7 @@ TEST_CASE("Process Data Watchdog expires in OP and falls back to SAFEOP with 0x0
     CHECK(node.esc.al_state() == sim::AlState::SafeOp);
     CHECK(node.esc.al_error());
     CHECK_EQ(node.esc.al_status_code(), sim::al_status::kSmWatchdog);
+    CHECK_EQ(node.esc.read_u16(0x0440U), 0x0000U);  // PD OK cleared; high byte reserved
 }
 
 TEST_CASE("DC propagation delay, FRMW drift compensation, and 1ms SYNC0 firing") {

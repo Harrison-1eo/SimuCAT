@@ -4,9 +4,9 @@ Open-source EtherCAT virtual bus and configuration engine (C++20).
 
 Phase 1 is a **Linux / WSL2 / macOS 3-axis Schneider Lexium 18ME CSP** virtual-bus
 prototype.  The repository ships an independently authored, MIT-licensed
-reference ESI fixture at
-[`devices/esi/lexium18me_reference.xml`](devices/esi/lexium18me_reference.xml)
-(40 dictionary objects, 4 SyncManagers, 6 RxPDOs, 5 TxPDOs).  It models the
+reference ESI fixture at `devices/esi/lexium18me_reference.xml`
+(40 dictionary objects, 4 SyncManagers, 6 RxPDOs, 5 TxPDOs); installed copies
+live under `share/simucat/devices/`.  It models the
 same wire-level identities and PDO shapes observed on the real drive; it is
 **not** the vendor's official ESI document and the vendor document is not
 shipped in this repository.  Users who hold the vendor's official
@@ -32,68 +32,89 @@ here.
 - **`libs/ecat_proto`** — EtherCAT `0x88A4` Ethernet/datagram codec for all 15
   command bytes, WKC semantics, command-specific data-size checks, reserved-bit
   validation, bounds-safe parsing, and a dependency-free streaming PCAP writer.
-  The CLI uses an atomic, mode-0600, quota-limited PCAP writer that refuses
-  overwrites unless `--force` is supplied and never follows symlinks.
-- **`libs/ecat_esi`** — self-contained ETG.2000 XML parser.  It parses the
-  complete reference fixture including sub-item types, bit sizes, access
-  flags, PDO flags, DC factors, mailbox flags, PDOs and EEPROM metadata.  The
-  XML parser is strict about malformed markup, entities and numeric values.
-  CLI/library capability checks reject a device without Phase 1's mailbox,
-  FMMU, process-data and DC requirements.
+  The CLI uses atomic, mode-0600 PCAP output with an explicit byte quota,
+  fsync-backed publication, no symlink following and no overwrite without
+  `--force`.  Capture timestamps use Unix epoch time from the live clock.
+  Reaching the quota stops capture gracefully and publishes the complete
+  prefix; it does not stop the simulator service.
+- **`libs/ecat_esi`** — self-contained ETG.2000 XML parser with strict UTF-8
+  and XML structure checks, checked numeric ranges, `BaseType`/`ArrayInfo`
+  expansion and `SubIdx`/name-based dictionary overrides.  It parses the
+  reference fixture and the vendor-provided LXM18ME V001 document (105
+  objects, 53 data types and 599 sub-indices; the vendor file is not
+  redistributed).  The capability check validates SM direction/control/range,
+  mailbox sizing, FMMU/PDO/DC requirements and does not sum alternative PDOs
+  that share a SyncManager.
 - **`libs/ecat_sii`** — ESI → SII EEPROM compiler with CRC-8, fixed identity
   and mailbox headers, STRINGS/GENERAL/FMMU/SyncM/TXPDO/RXPDO/DC TLV
-  categories, strict bounds checks and parse-side validation.  Incomplete or
+  categories, checked bounds, complete structural/reference validation,
+  `PdoDefault` flags and compile-then-parse self-validation.  Incomplete or
   malformed images are rejected rather than reported as valid.
 - **`libs/ecat_sim`**
   - `EscCore`: 64 KiB address space, ET1100 information registers, AL state
-    machine with standard error codes, bounded mailbox queues, process-data
-    SyncManagers, byte- and bit-level FMMU mapping, process-data watchdog, SII
-    read/write/reload, DC port timestamps, FRMW drift correction and SYNC0.
-    SM/FMMU configuration is immutable in SAFEOP/OP, ranges and aliases are
-    validated, and Reload is blocked while process data is active.
+    machine with standard ETG status codes, bounded mailbox queues,
+    process-data SyncManagers, byte- and bit-level FMMU mapping, process-data
+    watchdog, PDI watchdog, SII read/write/reload, DC port timestamps, FRMW
+    drift correction, SYNC0 and SYNC1.  FreeRun events are coalesced at frame
+    boundary; active FMMUs are revalidated before every logical access.  SM/FMMU
+    configuration is immutable in SAFEOP/OP, ranges and aliases are validated,
+    and Reload is blocked while process data is active.
   - `MailboxRouter` / `CoeEngine`: CoE SDO Expedited, Normal and Segmented
-    transfers, Complete Access, SDO Information (ODList/ObjDesc/EntryDesc),
-    dynamic PDO assignment/mapping validation and standard SDO aborts.
-    Direction/access rules are enforced for RxPDOs and TxPDOs; PDO writes use
-    the same per-object validators as SDO writes.  Object/entry names that do
-    not fit one mailbox frame return an SDO Info error (fragmentation of
-    ObjDesc/EntryDesc is not part of this release).
+    transfers, Complete Access, SDO Information (ODList/ObjDesc/EntryDesc)
+    with multi-fragment responses, dynamic PDO assignment/mapping validation
+    and standard SDO aborts.  Complete Access enforces the same RO/WO and
+    PreOP rules as ordinary SDO access, and sparse/bit-packed records without
+    a complete-byte image are rejected with 06040043 rather than a truncated
+    success.  Direction/access rules are enforced for RxPDOs and TxPDOs.  PDO
+    writes use the same per-object validators; rejected cyclic values are
+    rolled back and latched as faults, except vendor-defined ignore cases such
+    as an unsupported 6060h mode written through PDO.
   - `Cia402ServoDevice`: LXM18ME-style CSP model with the CiA 402 power state
     machine, user-unit position/velocity/following-error telemetry, gear-ratio
-    scaling from YAML, soft/hard limits, following error window/timeout,
-    first-enable jump protection and brake release/engage delays.
-    `6502h` advertises only CSP (`0x80`, CiA 402 bit 7); only mode 8 is
-    implemented.  Invalid
-    mode requests via SDO abort or PDO fail closed through the configured
-    0x6085 fault ramp.  Quick-stop and fault-reaction option **2** are the only
-    option codes accepted; option 2 uses the 6085 ramp.  `6091h` gear ratio is
-    a start-up configuration and is read-only at runtime.  `1C32h`/`1C33h`
-    SyncManager sync objects, `2013h:06` (`C13.05`), and `203Fh` (`uint16`
-    manufacturer error code) are exposed so real-hardware masters such as
-    `soem_lexium3_probe.c` can drive the simulator without code changes.  This
-    is a kinematic model with an acceleration-based torque proxy, not a
-    motor/inertia physics model.
+    scaling for position, velocity, acceleration/deceleration and limits,
+    soft/hard limits, following-error window/timeout, first-enable jump
+    protection and brake release/engage delays.  CSP acceleration limits come
+    from the YAML servo configuration and are gear-scaled; 60C5h/60C6h remain
+    exposed as UDINT compatibility objects for unimplemented profile modes.
+    Directional/absolute torque limits (60E0h/60E1h/6072h), 60FEh logical
+    digital outputs (DO1..DO3 bits), implemented quick-stop/fault-reaction
+    option codes and two-channel touch probes (60B8h..60BDh, 60D5h..60D8h with
+    injectable DI4/DI5 edges) are modeled.  `6502h` advertises only CSP
+    (`0x80`, CiA 402 bit 7); other drive modes remain Phase 2.  `1C32h`/`1C33h`
+    expose the configured cycle time and DC sync mode, `2013h:06` (`C13.05`)
+    and `203Fh` (`uint16` manufacturer error code) are available to real
+    masters.  This remains a kinematic model with an acceleration-based torque
+    proxy, not a motor/inertia physics model.
   - `TopologyGraph` / `TopologyLoader`: strict, transactional 3-axis
     daisy-chain loader, 4-port forwarding graph with an iterative (stack-safe)
-    traversal, cycle guards, DC propagation delay, wire delays and Fail-safe
-    error handling.  Unknown/duplicate YAML keys, bad numbers, non-finite
-    values, duplicate names/aliases and unsafe nesting are errors.  The loader
-    enforces a 256-node ceiling and caches repeated ESI files.
+    traversal, cycle guards, DC path-specific propagation delay, wire delays
+    and Fail-safe error handling.  Unknown/duplicate YAML keys, bad numbers,
+    non-finite values, duplicate names/aliases, out-of-range serials/limits
+    and unsafe nesting are errors.  The loader enforces a 256-node ceiling,
+    makes no partial changes on a failed build and caches repeated ESI files.
   - Transports: `InMemory`, `Lockstep`, `UnixSocket`, `UdpTransport`, and Linux
     `TapTransport` / `VethRawTransport`.  On Linux Unix sockets use
-    `SO_PASSCRED`/`SCM_CREDENTIALS` and accept only same-effective-UID peers,
-    pin the source path, enforce mode 0600, refuse other owners' stale sockets,
-    and remove only the inode they created.  UDP binds exclusively (no
-    `SO_REUSEADDR`), pins the first/configured peer and drops other sources.
-    Oversize receives are rejected rather than silently truncated.
+    `SO_PASSCRED`/`SCM_CREDENTIALS`, accept only same-effective-UID peers, pin
+    peer dev/inode/UID, enforce mode 0600, use a per-UID default path and remove
+    only the inode they created.  UDP binds exclusively and is fail-closed:
+    there is no implicit first-packet identity.  A fixed peer is required, or
+    `--allow-unauthenticated` explicitly opts into unauthenticated discovery;
+    non-loopback binds always require that opt-in.  TAP uses the character-device
+    read path correctly; veth has per-interface exclusion and does not discard
+    same-interface local master requests.
   - `MiniMaster`: deterministic L1/L2 test master.  Its SDO mailbox layout is
-    read from SII automatically and malicious/oversized SDO replies, OD lists,
-    fragment counts and lack-of-progress loops are bounded.
+    read from SII automatically, empty SDO downloads take the Normal path,
+    ODList type 0 is decoded as counts, and malicious/oversized SDO replies,
+    fragment counts, missing progress and malformed mailbox headers are bounded
+    and rejected.
 - **`apps/simucat_cli`** — `demo-lexium3`, `run`, `sii-compile`, `inspect-esi`,
-  `--version` and per-command `--help`.  Unknown/inapplicable/double options
-  and missing values fail (exit code 2).  `demo-lexium3` uses fixed acceptance
-  tolerances independent of user-editable following-error windows and requires
-  complete motion, healthy status, released brakes and SYNC0 counts.
+  `--version` and per-command `--help`, plus explicit `--peer-ip/--peer-port`,
+  `--pcap-max-bytes`, `--require-phase1` and safe signal cleanup.  Unknown/
+  inapplicable/double options and missing values fail (exit code 2).
+  `demo-lexium3` uses fixed acceptance tolerances independent of user-editable
+  following-error windows and requires complete motion, healthy status,
+  released brakes and SYNC0 counts.  Installed data lookup now prefers the
+  executable-relative location (including macOS) over the current directory.
 - **L3 integration** — `tests/integration/soem_lexium3_csp.c` runs real
   unmodified SOEM v1.4.0 over veth with the factory PDO mapping, adaptive
   CiA 402 enable, DC sync and a quick-stop assertion.  `verify_pcap.py`
@@ -103,30 +124,41 @@ here.
   structural evidence, not proof of provenance or of a completed scenario.
   Functional acceptance comes from the live simulator/master assertions and
   their non-zero-on-failure exit status.
-- **Hardware probe** — `tests/integration/soem_lexium3_probe.c` is a safe
-  three-drive probe (default: hold current position; optional `--step N` with
-  N limited to ±10000 counts).  See `docs/hardware-verification.md`.
+- **Hardware probe** — `tests/integration/soem_lexium3_probe.c` performs
+  no-enable discovery by default (SOEM may configure addresses/mailboxes and
+  request PREOP, but no axis is enabled and no process data is written).
+  Enabling requires exactly three verified
+  LXM18ME axes, checked 12 B RxPDO / 28 B TxPDO layout, CSP mode confirmation,
+  `--confirm-enable`, and either `--hold` or bounded `--step N` (±10000
+  counts checked against 607Dh limits).  The probe verifies the quick stop,
+  runs the stop ramp on an absolute 1 ms schedule, reads back and verifies the
+  restored per-axis C13.05/sync settings, and handles SIGINT/SIGTERM/SIGHUP/SIGQUIT.  See
+  `docs/hardware-verification.md`.
 
 ### Deliberate Phase 1 limits
 
-- The `60B8h`/`60B9h`/`60BAh`/`60BCh` touch-probe fields and `60FEh:1`
-  physical-output field are carried as PDO-compatible storage; no mechanical
-  touch-probe edge capture or physical output bridge is claimed.
-- SDO Info object/entry names must fit in the configured mailbox frame.  There
-  is no ObjDesc/EntryDesc multi-fragment support.  CoE mailbox SyncManagers
-  must be at least 24 bytes so a complete SDO Info response fits its frame.
+- Touch probes and 60FEh outputs are logical models driven by injected DI4/DI5
+  edges and mask/command bits; no physical terminal or power-stage bridge is
+  claimed.  The kinematic servo model does not model motor inertia or real
+  torque physics.
 - CoE/SDO peers that ignore WKC=0 for a mailbox write do not implement the
   simulator's explicit busy/backpressure signal; the default single-request
   path never triggers it.
-- No real-time hard guarantee is claimed.  `run` uses a poll loop and
-  `RealTimeClock`; the deterministic core is suitable for CI, HIL development
-  and protocol validation, not hard-real-time plant simulation.
-- The SM2 process-data watchdog is modeled in SAFEOP/OP.  The PDI watchdog
-  registers (`0x0410`/`0x0441`) are present as register state but no separate
-  PDI task/PDI watchdog is modeled.
-- The single-threaded topology/ESC API is not safe for concurrent callers.
-- Phase 1 supports only mode 8 (CSP), CiA 402 stopping option 2, and the
-  Lexium 18ME-style servo model.
+- No real-time hard guarantee is claimed.  `run` uses a poll loop and a
+  monotonic, epoch-anchored clock; the deterministic core is suitable for CI,
+  HIL development and protocol validation, not hard-real-time plant simulation.
+- The SM2 process-data and PDI watchdogs are modeled in SAFEOP/OP using the
+  0x0410 timeout, 0x0440..0x0443 status/counters and DL Status 0x0110.1;
+  there is no separate real PDI task.  The single-threaded topology/ESC API is
+  not safe for concurrent callers.
+- Quick-stop 605Ah supports 0/2/3/6/7; fault-reaction 605Eh supports -5..4.
+  Options needing the unmodeled 6084/609A HM ramp (605A 1/5, 605E -2/1) and
+  other unsupported codes are rejected with 06090030.  Complete Access on the
+  sparse/bit-packed 1C32h/1C33h/2013h records is rejected with 06040043;
+  ordinary single-subindex SDO access and the supported dense records work.
+- Phase 1 supports only mode 8 (CSP), the Lexium 18ME-style servo model and the
+  stop-option subset above; PP/PV/PT/HM/CSV/CST and topology features listed
+  as Phase 2 remain roadmap items.
 
 ## Prerequisites
 
@@ -168,7 +200,8 @@ simucat sii-compile --esi devices/esi/lexium18me_reference.xml --out lxm18me.bin
 simucat demo-lexium3 --topology devices/topologies/lexium18me_3axis_csp.yaml \
     --cycles 60 --pcap lexium3.pcap
 simucat run --topology devices/topologies/lexium18me_3axis_csp.yaml \
-    --transport udp --bind 127.0.0.1 --port 34980 --pcap run.pcap
+    --transport udp --bind 127.0.0.1 --port 34980 \
+    --peer-ip 127.0.0.1 --peer-port 34981 --pcap run.pcap
 ```
 
 `--cycles` is the number of motion cycles after the 60-cycle enable/brake
@@ -178,23 +211,31 @@ trajectory and raises its own follow-up checks; relaxing the YAML
 `following_error_window` cannot make a non-tracking run succeed.
 
 `--pcap` never truncates an existing file unless `--force` is supplied.  PCAP
-output is written to a private temporary file and atomically published only on
-successful finalization.  Symlinks, FIFOs and directories are rejected.
-`sii-compile --out` uses the same exclusive default and `--force` behavior.
+output is written to a private temporary file, fsynced and atomically published
+only on successful finalization.  Symlinks, FIFOs and directories are rejected.
+The default capture quota is 256 MiB (`--pcap-max-bytes N`, `0` = unlimited);
+reaching it stops recording but keeps the bus service running and publishes
+the valid prefix.  `sii-compile --out` uses the same exclusive default,
+`--force`, fsync and atomic-publish behavior.
 
-Exit codes are **0** (success), **1** (runtime/data/output failure) and **2**
-(command-line usage error).  `SIMUCAT_TOPOLOGY` overrides the default topology
-path; after installation the default is also resolved from `share/simucat`.
+Normal exit codes are **0** (success), **1** (runtime/data/output failure) and
+**2** (command-line usage error).  `run` and `demo` handle SIGINT, SIGTERM,
+SIGHUP and SIGQUIT by cleaning up and returning the shell convention
+**128+signal** (130/143/129/131); other fatal signals follow the OS default.
+`SIMUCAT_TOPOLOGY` overrides the default topology path; after installation the
+default is also resolved from `share/simucat`.
 
 ### Network exposure
 
 The CLI default UDP binding is `127.0.0.1`.  EtherCAT has no authentication in
-this simulator: binding `0.0.0.0` is refused unless an explicit
-`--allow-unauthenticated` flag is supplied.  Do **not** use that flag or raw
-TAP/veth interfaces on a host reachable by untrusted users.
-`run --transport tap|veth` requires the corresponding network capabilities.
-Unix sockets are restricted to the same effective UID on Linux and are not a
-substitute for host access control.
+this simulator, so UDP is fail-closed: provide both `--peer-ip` and `--peer-port`
+or explicitly supply `--allow-unauthenticated` for unauthenticated first-packet
+discovery.  Any bind outside the `127.0.0.0/8` loopback network always requires
+the explicit flag and emits a warning.  Do not use that flag or raw TAP/veth
+interfaces on a host reachable by untrusted users.  `run --transport tap|veth`
+requires the corresponding network capabilities.  Unix sockets use a private
+per-user default path and are restricted to the same effective UID on Linux;
+they are not a substitute for host access control.
 
 ## Consumer installation
 
@@ -211,10 +252,13 @@ find_package(SimuCAT CONFIG REQUIRED)
 target_link_libraries(my_tool PRIVATE simucat::ecat_sim)
 ```
 
-The package exports `simucat::ecat_proto`, `simucat::ecat_esi`,
-`simucat::ecat_sii` and `simucat::ecat_sim`, plus headers, the `simucat`
-executable, the reference ESI/topology data, README and license files.  The
-default topology resolves relative to the installed executable.
+The exported targets propagate the C++20 requirement, so the `find_package` +
+`target_link_libraries` snippet above is sufficient.  The package includes
+`simucat::ecat_proto`, `simucat::ecat_esi`, `simucat::ecat_sii` and
+`simucat::ecat_sim`, headers, the `simucat` executable, the reference
+ESI/topology data, README, hardware-verification notes, design manual and
+license files.  The default topology resolves relative to the installed
+executable on Linux and macOS.
 
 ## L3 SOEM/tshark integration
 
@@ -233,7 +277,7 @@ proof that a scenario really ran.
 ## Hardware verification (RK3588 + 3 × Lexium 18ME)
 
 The board `rk3588-4eth` (Linux 5.10 PREEMPT_RT) with three real Lexium 18ME
-drives was used for read-only discovery and a safe SOEM probe:
+drives was used for no-enable discovery and a safe SOEM probe:
 
 - Real drive identity: vendor `0x00000BC6`, product `0x00096041`, revision
   `0x00000001`; 4 SMs at `0x1000/256`, `0x1400/256`, `0x1800/12`, `0x1C00/28`;
@@ -244,8 +288,18 @@ drives was used for read-only discovery and a safe SOEM probe:
   while deactivated, and handles workable DC sequencing and fault reset.
 - With those settings the three drives entered OPERATIONAL and reported
   `SW=0x1637` (OperationEnabled, no error) while holding position and during a
-  limited ±1000-count CSP step.  The probe restores `C13.05` to factory value 1
-  on exit.
+  limited ±1000-count CSP step.  The hardened 2026-12-25 run additionally
+  verified the quick-stop result (`SW=0x1650`, error `0x0000`), ran the stop
+  ramp on an absolute 1 ms schedule, and restored (with readback) the original
+  per-axis C13.05/sync settings.  The complete probe outputs and shell-recorded
+  exit statuses are preserved in
+  `docs/real-probe-hold-2026-12-25.log` and
+  `docs/real-probe-step1000-2026-12-25.log`.
+- The probe performs no-enable discovery unless `--hold` or `--step N` is combined with
+  `--confirm-enable`; it refuses mismatched identity/layout and optionally
+  accepts an explicit `--allow-mode-quirk` only after checking the 6061h mode
+  display.  See the updated `docs/hardware-verification.md` for the safety
+  sequence.
 - The real drive reports `6502h = 0x3AD`, which sets bit 7 (`0x80` = CSP,
   per IEC 61800-7-201 where mode `N` maps to bit `N - 1`) along with PP/PV/TQ/
   HM/CSV/CST while leaving bit 6 (`0x40` = IP) clear.  The Phase 1 simulator

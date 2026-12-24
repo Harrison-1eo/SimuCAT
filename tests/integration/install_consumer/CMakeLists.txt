@@ -1,8 +1,9 @@
 cmake_minimum_required(VERSION 3.25)
 project(SimuCATConsumer LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Deliberately do not set a C++ standard here.  Consumers must inherit it from
+# the installed SimuCAT targets; this is the regression for the exported
+# compile-feature contract.
 
 find_package(SimuCAT CONFIG REQUIRED)
 

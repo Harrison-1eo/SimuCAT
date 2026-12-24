@@ -27,7 +27,7 @@ else ifeq ($(BUILD_MODE),ubsan)
 	LDFLAGS_SAN := -fsanitize=undefined
 	BUILD_DIR := build/make-ubsan
 else ifeq ($(BUILD_MODE),asan)
-	OPT_FLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+	OPT_FLAGS := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 	LDFLAGS_SAN := -fsanitize=address,undefined
 	BUILD_DIR := build/make-asan
 else
@@ -64,7 +64,11 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_cia402_servo \
 	$(BUILD_DIR)/test_transport_and_e2e \
 	$(BUILD_DIR)/test_hardening \
-	$(BUILD_DIR)/test_release_gates
+	$(BUILD_DIR)/test_esc_hardening \
+	$(BUILD_DIR)/test_release_gates \
+	$(BUILD_DIR)/test_config_hardening \
+	$(BUILD_DIR)/test_coe_servo_hardening \
+	$(BUILD_DIR)/test_transport_hardening
 
 .PHONY: all libs cli tests check check-local check-ubsan check-asan check-release clean
 

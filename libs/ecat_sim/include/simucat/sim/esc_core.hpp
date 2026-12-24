@@ -31,9 +31,12 @@ inline constexpr uint16_t kUnspecifiedError       = 0x0001U;
 inline constexpr uint16_t kInvalidStateChange     = 0x0011U;
 inline constexpr uint16_t kUnknownRequestedState  = 0x0012U;
 inline constexpr uint16_t kBootstrapNotSupported  = 0x0013U;
+// ETG.1000.6 AL Status Code table.  0x0015 and 0x0016 are both described as
+// "Invalid mailbox configuration"; SyncManager 0/1 failures use 0x0016.
 inline constexpr uint16_t kInvalidMailboxConfig   = 0x0016U;
-inline constexpr uint16_t kInvalidSmInConfig      = 0x0017U;
-inline constexpr uint16_t kInvalidSmOutConfig     = 0x0018U;
+inline constexpr uint16_t kInvalidSmConfig        = 0x0017U;  // range/overlap
+inline constexpr uint16_t kInvalidInputsAvailable = 0x0018U;
+inline constexpr uint16_t kInvalidOutputs         = 0x0019U;
 inline constexpr uint16_t kSyncError              = 0x001AU;
 inline constexpr uint16_t kSmWatchdog             = 0x001BU;
 inline constexpr uint16_t kInvalidSmTypes         = 0x001CU;
@@ -81,11 +84,17 @@ struct DcState {
     uint8_t activation_reg = 0;  // 0x0981: bit 0 SyncOut, bit 1 SYNC0, bit 2 SYNC1
     uint64_t sync0_start_time_ns = 0;
     uint32_t sync0_cycle_time_ns = 0;
-    uint32_t sync1_cycle_time_ns = 0;
     uint64_t next_sync0_time_ns = 0;
     uint64_t sync0_count = 0;
     bool sync0_armed = false;
     bool sync0_start_programmed = false;
+
+    // ET1100: 0x09A4 is the SYNC1 delay relative to a SYNC0 pulse, not an
+    // independent period.  0x0998..0x099F is the read-only 64-bit Next SYNC1
+    // Pulse register derived from this delay and the SYNC0 schedule.
+    uint32_t sync1_delay_ns = 0;
+    uint64_t sync1_count = 0;
+    bool sync1_first_pulse_pending = false;
 
     [[nodiscard]] uint64_t system_time_ns() const noexcept {
         // ET1100 64-bit SystemTime uses unsigned modulo-2^64 arithmetic (no signed-overflow UB)
@@ -96,6 +105,11 @@ struct DcState {
 
     [[nodiscard]] bool sync0_active() const noexcept {
         return (activation_reg & 0x03U) == 0x03U && sync0_cycle_time_ns > 0;
+    }
+    [[nodiscard]] bool sync1_active() const noexcept {
+        // SYNC1 pulses are derived from SYNC0 events, so the SYNC0 timebase
+        // must be active as well as the SYNC1 enable bit.
+        return sync0_active() && (activation_reg & 0x04U) != 0U;
     }
 };
 
@@ -110,12 +124,18 @@ public:
     using AlTransitionValidator = std::function<uint16_t(AlState old_state, AlState new_state)>;
     using AlStateChangeCallback = std::function<void(AlState old_state, AlState new_state)>;
     using Sync0Callback = std::function<void(double dt_sec, uint64_t system_time_ns)>;
+    using Sync1Callback = Sync0Callback;
     using ProcessDataRxCallback = std::function<void(std::span<const uint8_t>)>;
 
     EscCore();
 
-    // Loads SII EEPROM binary image and initializes alias & default SM layout if desired.
-    void load_sii_image(std::vector<uint8_t> image);
+    // Loads an SII EEPROM image and applies its station alias / default SM
+    // layout.  Returns true only when the image is structurally valid and the
+    // complete candidate configuration was accepted.  On failure the image is
+    // still retained for inspection but the live SM layout is left unchanged;
+    // sii_apply_ok() reports the last result (also after an SII Reload).
+    bool load_sii_image(std::vector<uint8_t> image);
+    [[nodiscard]] bool sii_apply_ok() const noexcept { return sii_apply_ok_; }
     [[nodiscard]] const std::vector<uint8_t>& sii_image() const noexcept { return sii_image_; }
 
     // Configures port physical link state (updates DL Status 0x0110).
@@ -126,20 +146,55 @@ public:
     void set_require_dc_sync0_for_op(bool required) noexcept { require_dc_sync0_for_op_ = required; }
     [[nodiscard]] bool require_dc_sync0_for_op() const noexcept { return require_dc_sync0_for_op_; }
 
-    // Optional simulated local clock drift in ppm (e.g. +20 ppm to test FRMW drift compensation).
-    bool set_clock_drift_ppm(double ppm) noexcept {
-        if (!std::isfinite(ppm) || ppm < -10000.0 || ppm > 10000.0) return false;
-        clock_drift_ppm_ = ppm;
-        return true;
-    }
+    // Optional simulated local clock drift in ppm (e.g. +20 ppm to test FRMW
+    // drift compensation).  Changing drift at runtime re-anchors the clock so
+    // already-accumulated local time is not recomputed with the new rate.
+    // Not noexcept: appending a bounded clock-mapping segment may allocate.
+    bool set_clock_drift_ppm(double ppm);
     [[nodiscard]] double clock_drift_ppm() const noexcept { return clock_drift_ppm_; }
+    // Bounded number of active drift/rate mapping segments (<= 16).
+    [[nodiscard]] std::size_t clock_segment_count() const noexcept {
+        return clock_segments_.size();
+    }
 
     // Callbacks connecting EscCore to MailboxRouter and IDeviceBehavior
     void set_mailbox_rx_callback(MailboxRxCallback cb) { on_mailbox_rx_ = std::move(cb); }
     void set_al_validator(AlTransitionValidator cb) { al_validator_ = std::move(cb); }
     void set_al_state_change_callback(AlStateChangeCallback cb) { on_al_state_change_ = std::move(cb); }
     void set_sync0_callback(Sync0Callback cb) { on_sync0_ = std::move(cb); }
+    void set_sync1_callback(Sync1Callback cb) { on_sync1_ = std::move(cb); }
     void set_process_data_rx_callback(ProcessDataRxCallback cb) { on_pd_rx_ = std::move(cb); }
+
+    // Frame transaction boundary used by TopologyGraph.  Process-data RX
+    // events are coalesced to one callback per slave after all datagrams in a
+    // frame have been processed.  Callers that drive process_datagram directly
+    // (without begin_frame) retain the old immediate callback behavior.
+    void begin_frame() noexcept {
+        in_frame_ = true;
+        pd_rx_pending_ = false;
+        pd_rx_pending_freerun_ = false;
+    }
+    void end_frame();
+    // True for the callback being delivered when the SM2 write that scheduled
+    // it happened while SYNC0 was inactive (FreeRun/SM-synchronous path).
+    // A later DC activation in the same frame must not suppress that event.
+    [[nodiscard]] bool pd_rx_event_was_freerun() const noexcept {
+        return pd_rx_event_was_freerun_;
+    }
+
+    // PDI watchdog.  A PDI heartbeat/kick is local-application activity and is
+    // independent of EtherCAT frames.  TopologyGraph kicks it whenever a
+    // device cycle runs; integrators can also call kick_pdi_watchdog().
+    // A zero 0x0410 timeout disables the watchdog.  Expiry is reported by
+    // pdi_watchdog_expired() and increments the write-to-clear 0x0443 counter.
+    // PDI watchdog OK/expired is reflected in DL Status 0x0110 bit 1.
+    // 0x0440..0x0441 is the read-only 16-bit PD watchdog status (only bit 0
+    // is defined: PD watchdog OK); PD and PDI counters are 0x0442 and 0x0443.
+    void kick_pdi_watchdog(uint64_t bus_time_ns) noexcept;
+    [[nodiscard]] bool pdi_watchdog_expired() const noexcept { return pdi_wdog_expired_; }
+    [[nodiscard]] uint64_t pdi_watchdog_timeout_ns() const noexcept;
+    [[nodiscard]] uint8_t pdi_watchdog_counter() const noexcept { return pdi_wdog_counter_; }
+    [[nodiscard]] bool pd_rx_event_pending() const noexcept { return pd_rx_pending_; }
 
     // Queues an outgoing mailbox frame into SM1 (sets SM1 Status Mailbox Full bit 0x08).
     // The queue is bounded so an unresponsive master cannot exhaust memory.
@@ -182,8 +237,14 @@ public:
 
     // Processes a single EtherCAT datagram in place (zero-allocation, exact ETG.1000.4 WKC rules).
     void process_datagram(proto::DatagramView& dg, uint64_t bus_time_ns);
+    // TopologyGraph overload: frmw_reference_seen carries per-datagram state in
+    // forwarding order so configured FRMW only writes/counts slaves after the
+    // reference slave that actually performed the read.
+    void process_datagram(proto::DatagramView& dg, uint64_t bus_time_ns,
+                          bool& frmw_reference_seen);
 
-    // Advances local DC clock, checks Process Data Watchdog, and fires DC SYNC0 callbacks.
+    // Advances local DC clock, checks Process Data and PDI watchdogs, and
+    // fires DC SYNC0 / SYNC1 callbacks at their programmed schedule.
     void step_time(uint64_t bus_time_ns);
 
     // Force an AL error transition from the application/device layer (e.g. Watchdog or Sync error).
@@ -193,6 +254,8 @@ private:
     bool read_physical(uint16_t ado, std::span<uint8_t> out, bool bitwise_or);
     bool write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t bus_time_ns);
     void process_logical(proto::DatagramView& dg, uint64_t bus_time_ns);
+    void process_datagram_impl(proto::DatagramView& dg, uint64_t bus_time_ns,
+                               bool& frmw_reference_seen);
 
     void update_dl_status_reg() noexcept;
     void update_al_status_regs() noexcept;
@@ -204,9 +267,11 @@ private:
     void reset_pd_watchdog(uint64_t bus_time_ns) noexcept;
     bool apply_sii_configuration();
 
-    void advance_local_clock(uint64_t bus_time_ns) noexcept;
+    void advance_local_clock(uint64_t bus_time_ns);
+    [[nodiscard]] uint64_t local_time_at(uint64_t bus_time_ns) const noexcept;
     [[nodiscard]] uint64_t pd_watchdog_timeout_ns() const noexcept;
     void restart_dc_sync0_schedule() noexcept;
+    [[nodiscard]] uint64_t next_sync1_pulse_ns() const noexcept;
 
     std::array<uint8_t, kMemorySize> mem_{};
     std::vector<uint8_t> sii_image_;
@@ -223,22 +288,50 @@ private:
     bool pd_wdog_expired_ = false;
     uint8_t pd_wdog_counter_ = 0;
 
+    // PDI watchdog: local application heartbeat, normally armed when the
+    // slave leaves INIT (a direct 0x0410 write or kick may also arm it).
+    // pdi_wdog_expired_ latches until a kick or timeout reconfiguration.
+    bool pdi_wdog_armed_ = false;
+    bool pdi_wdog_expired_ = false;
+    uint8_t pdi_wdog_counter_ = 0;
+    uint64_t last_pdi_activity_ns_ = 0;
+
+    // Per-frame process-data RX coalescing.
+    bool in_frame_ = false;
+    bool pd_rx_pending_ = false;
+    bool pd_rx_pending_freerun_ = false;
+    bool pd_rx_event_was_freerun_ = false;
+
+    // SII load/apply result (false for malformed images or rejected SM layout).
+    bool sii_apply_ok_ = false;
+
     // Mailbox TX queue for SM1
     std::deque<std::vector<uint8_t>> mbx_tx_queue_;
     std::size_t mbx_tx_queued_bytes_ = 0U;
 
     // DC state
+    static constexpr std::size_t kMaxClockSegments = 16U;
+    struct ClockSegment {
+        uint64_t bus_begin_ns = 0;
+        uint64_t local_begin_ns = 0;
+        double ppm = 0.0;
+    };
     DcState dc_;
+    std::deque<uint64_t> pending_sync1_pulses_;
+    std::vector<ClockSegment> clock_segments_;
     double clock_drift_ppm_ = 0.0;
     double drift_accum_ns_ = 0.0;
     uint64_t last_bus_time_ns_ = 0;
     bool has_clock_anchor_ = false;
+    uint64_t clock_anchor_bus_ns_ = 0;
+    uint64_t clock_anchor_local_ns_ = 0;
 
     // Callbacks
     MailboxRxCallback on_mailbox_rx_;
     AlTransitionValidator al_validator_;
     AlStateChangeCallback on_al_state_change_;
     Sync0Callback on_sync0_;
+    Sync0Callback on_sync1_;
     ProcessDataRxCallback on_pd_rx_;
 };
 

@@ -84,7 +84,7 @@ flowchart TB
 
 | 验证层级 | 运行环境 | 验证手段与裁判 | 覆盖目标 |
 | :--- | :--- | :--- | :--- |
-| **L1：协议与确定性单元测试** | **macOS 原生（秒级编译）** | 自研单测框架 + `InMemoryTransport` + `VirtualStepClock` + 内置 `MiniMaster` + ASan/UBSan | 帧编解码、WKC、4 端口转发、SII CRC、FMMU 位映射、CoE/FoE/EoE/SoE、DC SYNC0、MDP 展开、CiA 402 物理动力学 |
+| **L1：协议与确定性单元测试** | **macOS 原生（秒级编译）** | 自研单测框架 + `InMemoryTransport` + `VirtualStepClock` + 内置 `MiniMaster` + ASan/UBSan | Phase 1 当前覆盖：帧编解码、WKC、4 端口转发、SII CRC、FMMU 位映射、CoE/SDO、DC SYNC0/SYNC1、PDI/PD watchdog、CSP 运动学。MDP、FoE/EoE/SoE、物理动力学属 Phase 2 roadmap，尚未实现 |
 | **L2：Wireshark 官方解析器仲裁** | **macOS / WSL2 本地** | `SimuCAT` 内置 `PcapRecorder` 直接写 `.pcap`，用 **Wireshark / `tshark` 官方 `ecat` / `coe` / `foe` 解析器** 自动扫描断言零畸形包（`!_ws.malformed`） | 以 Wireshark 官方 dissector 作为“第三方权威规范裁判”，避免自说自话 |
 | **L3：真实第三方主站黑盒集成** | **macOS Docker / WSL2 / Linux VM** | 未修改的 **SOEM**（及后期 **IgH `ec_generic`**）连接 `veth`/`tap`，覆盖单伺服、3 轴 Lexium 18ME、混合 IO+伺服、多分支耦合器、热插拔与断线冗余场景 | Phase 1 验证 3 轴真实 SOEM 互操作；扩展场景属后续阶段 |
 

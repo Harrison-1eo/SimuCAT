@@ -92,6 +92,10 @@ struct EsiDcOpMode {
 
 struct EsiObjectSubItem {
     uint8_t sub_idx = 0;
+    // True when SubIdx/SubIndex was explicitly present in the ESI. Object
+    // Info overrides must be merged by SubIdx, never by their position in the
+    // (possibly sparse) DataType SubItem list.
+    bool sub_idx_explicit = false;
     std::string name;
     std::string type;
     uint32_t bit_size = 0;
@@ -105,6 +109,12 @@ struct EsiObjectSubItem {
 
 struct EsiDataType {
     std::string name;
+    // ETG.2000 DataType derivation. BaseType without ArrayInfo is an alias;
+    // BaseType together with ArrayInfo describes a homogeneous array.
+    std::string base_type;
+    bool has_array_info = false;
+    int32_t array_lbound = 0;
+    uint32_t array_elements = 0;
     uint32_t bit_size = 0;
     std::vector<EsiObjectSubItem> sub_items;
 };
@@ -150,7 +160,14 @@ struct EsiFile {
     std::vector<EsiDevice> devices;
 
     [[nodiscard]] const EsiDevice* find_device(uint32_t product_code, uint32_t revision_no) const noexcept;
+    // Returns a unique name/type match. If more than one device matches
+    // (including a name of one device and the type of another), returns
+    // nullptr instead of silently selecting the first entry.
     [[nodiscard]] const EsiDevice* find_device_by_name(std::string_view name) const noexcept;
+    // Same lookup with a diagnostic for "not found" versus "ambiguous".
+    // Supports optional "name:" and "type:" selector prefixes.
+    [[nodiscard]] const EsiDevice* find_device_unique(std::string_view selector,
+                                                      std::string* error_out = nullptr) const;
 };
 
 struct EsiParseResult {

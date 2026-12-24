@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -19,6 +20,11 @@ namespace simucat::sim {
 
 namespace {
 
+// 607Fh/6085h/60C5h/60C6h are CoE UDINT objects. Values above this bound would
+// be silently truncated when the servo reads its configuration back from the
+// object dictionary, so reject them at the YAML/loader boundary instead.
+constexpr double kMaxServoU32Parameter = 4294967295.0;
+
 std::string trim(std::string_view sv) {
     std::size_t a = 0;
     while (a < sv.size() && std::isspace(static_cast<unsigned char>(sv[a]))) ++a;
@@ -30,64 +36,238 @@ std::string trim(std::string_view sv) {
 std::string strip_comment(std::string_view line) {
     bool in_single = false;
     bool in_double = false;
+    // Quoting only starts when the first non-space character of a mapping
+    // value is a quote.  After a plain scalar has begun, quotes are ordinary
+    // scalar characters: `rock 'n roll # comment` must still strip the comment.
+    bool expecting_scalar = false;
     for (std::size_t i = 0; i < line.size(); ++i) {
         const char c = line[i];
-        if (c == '\'' && !in_double) in_single = !in_single;
-        else if (c == '"' && !in_single) in_double = !in_double;
-        else if (c == '#' && !in_single && !in_double) return std::string(line.substr(0, i));
+        if (in_double) {
+            if (c == '\\' && i + 1U < line.size()) {
+                ++i;
+                continue;
+            }
+            if (c == '"') in_double = false;
+            continue;
+        }
+        if (in_single) {
+            if (c == '\'') {
+                if (i + 1U < line.size() && line[i + 1U] == '\'') {
+                    ++i;
+                    continue;
+                }
+                in_single = false;
+            }
+            continue;
+        }
+        if (c == ' ' || c == '\t') continue;
+        if (c == '#' && (i == 0U || line[i - 1U] == ' ' || line[i - 1U] == '\t')) {
+            // YAML comments start only at a token boundary (" #"), not in
+            // "name#suffix" where the '#' is part of the scalar.
+            return std::string(line.substr(0, i));
+        }
+        if ((c == '\'' || c == '"') && expecting_scalar) {
+            in_single = c == '\'';
+            in_double = c == '"';
+            expecting_scalar = false;
+            continue;
+        }
+        if (c == ':' &&
+            (i + 1U == line.size() || line[i + 1U] == ' ' || line[i + 1U] == '\t')) {
+            expecting_scalar = true;
+            continue;
+        }
+        expecting_scalar = false;
     }
     return std::string(line);
 }
 
+void append_yaml_codepoint(std::string& out, uint32_t cp) {
+    if (cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+        throw std::invalid_argument("invalid Unicode escape in quoted scalar");
+    }
+    if (cp <= 0x7FU) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+        out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+        out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+        out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+}
+
 std::string unquote(std::string s) {
     s = trim(s);
-    const bool leading_quote = !s.empty() && (s.front() == '"' || s.front() == '\'');
-    const bool trailing_quote = !s.empty() && (s.back() == '"' || s.back() == '\'');
-    if (leading_quote || trailing_quote) {
-        if (s.size() < 2U || s.front() != s.back()) {
-            throw std::invalid_argument("unclosed quote in topology value");
+    if (s.empty()) return {};
+    const char quote = s.front();
+    if (quote != '"' && quote != '\'') {
+        if (quote == '{' || quote == '[' || quote == '&' || quote == '*' || quote == '!' ||
+            quote == '|' || quote == '>' || quote == '%' || quote == '@' || quote == '`' ||
+            quote == '?') {
+            throw std::invalid_argument("unsupported YAML syntax in scalar value");
         }
-        return s.substr(1, s.size() - 2);
+        if (s.size() >= 2U && s[0] == '-' && (s[1] == ' ' || s[1] == '\t')) {
+            throw std::invalid_argument("unsupported YAML sequence in scalar value");
+        }
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == ':' && i + 1U < s.size() &&
+                (s[i + 1U] == ' ' || s[i + 1U] == '\t')) {
+                throw std::invalid_argument("unsupported nested mapping in scalar value");
+            }
+        }
+        return s;
     }
-    return s;
+    std::string out;
+    if (quote == '\'') {
+        for (std::size_t i = 1U; i < s.size(); ++i) {
+            if (s[i] == '\'') {
+                if (i + 1U < s.size() && s[i + 1U] == '\'') {
+                    out.push_back('\'');
+                    ++i;
+                    continue;
+                }
+                if (i + 1U != s.size()) {
+                    throw std::invalid_argument("trailing data after single-quoted scalar");
+                }
+                return out;
+            }
+            out.push_back(s[i]);
+        }
+        throw std::invalid_argument("unclosed quote in topology value");
+    }
+    for (std::size_t i = 1U; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '"') {
+            if (i + 1U != s.size()) {
+                throw std::invalid_argument("trailing data after double-quoted scalar");
+            }
+            return out;
+        }
+        if (c != '\\') {
+            out.push_back(c);
+            continue;
+        }
+        if (++i >= s.size()) throw std::invalid_argument("unclosed escape in quoted scalar");
+        const char esc = s[i];
+        switch (esc) {
+            case '"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case '0': out.push_back('\0'); break;
+            case 'a': out.push_back('\a'); break;
+            case 'b': out.push_back('\b'); break;
+            case 't': out.push_back('\t'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'v': out.push_back('\v'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'r': out.push_back('\r'); break;
+            case 'e': out.push_back('\x1B'); break;
+            case ' ': out.push_back(' '); break;
+            case 'x':
+            case 'u':
+            case 'U': {
+                const std::size_t digits = (esc == 'x') ? 2U : (esc == 'u') ? 4U : 8U;
+                if (i + digits >= s.size()) {
+                    throw std::invalid_argument("truncated Unicode escape in quoted scalar");
+                }
+                uint32_t cp = 0U;
+                for (std::size_t k = 0U; k < digits; ++k) {
+                    const char h = s[++i];
+                    uint32_t d = 0U;
+                    if (h >= '0' && h <= '9') d = static_cast<uint32_t>(h - '0');
+                    else if (h >= 'a' && h <= 'f') d = static_cast<uint32_t>(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') d = static_cast<uint32_t>(h - 'A' + 10);
+                    else throw std::invalid_argument("invalid hex digit in quoted scalar escape");
+                    cp = (cp << 4U) | d;
+                }
+                append_yaml_codepoint(out, cp);
+                break;
+            }
+            default:
+                throw std::invalid_argument("unsupported escape sequence in quoted scalar");
+        }
+    }
+    throw std::invalid_argument("unclosed quote in topology value");
 }
 
 long long parse_integer(std::string_view raw, long long min_value, long long max_value,
                         const char* key) {
-    const std::string s = unquote(std::string(raw));
+    const std::string s = trim(raw);
     if (s.empty()) throw std::invalid_argument(std::string(key) + " is empty");
-    std::size_t used = 0;
-    long long value = 0;
-    try {
-        value = std::stoll(s, &used, 0);
-    } catch (const std::exception&) {
-        throw std::invalid_argument(std::string(key) + " is not an integer");
+    std::size_t i = 0U;
+    bool negative = false;
+    if (s[i] == '+' || s[i] == '-') {
+        negative = s[i] == '-';
+        ++i;
+        if (i == s.size()) throw std::invalid_argument(std::string(key) + " is not an integer");
     }
-    if (used != s.size() || value < min_value || value > max_value) {
-        throw std::invalid_argument(std::string(key) + " is out of range or has trailing data");
+    int base = 10;
+    if (i + 1U < s.size() && s[i] == '0' && (s[i + 1U] == 'x' || s[i + 1U] == 'X')) {
+        base = 16;
+        i += 2U;
+        if (i == s.size()) throw std::invalid_argument(std::string(key) + " is not an integer");
+    } else if (base == 10 && s[i] == '0' && i + 1U < s.size()) {
+        // Legacy octal is ambiguous (010 used to become 8). Reject it instead
+        // of silently changing the configured value.
+        throw std::invalid_argument(std::string(key) +
+                                    " uses ambiguous leading-zero decimal syntax");
+    }
+    const uint64_t positive_limit =
+        static_cast<uint64_t>(std::numeric_limits<long long>::max());
+    const uint64_t limit = negative ? positive_limit + 1ULL : positive_limit;
+    uint64_t magnitude = 0U;
+    for (; i < s.size(); ++i) {
+        const char c = s[i];
+        uint64_t digit = 0U;
+        if (c >= '0' && c <= '9') digit = static_cast<uint64_t>(c - '0');
+        else if (base == 16 && c >= 'a' && c <= 'f') digit = static_cast<uint64_t>(c - 'a' + 10);
+        else if (base == 16 && c >= 'A' && c <= 'F') digit = static_cast<uint64_t>(c - 'A' + 10);
+        else throw std::invalid_argument(std::string(key) + " is not an integer");
+        if (digit >= static_cast<uint64_t>(base) ||
+            magnitude > (limit - digit) / static_cast<uint64_t>(base)) {
+            throw std::invalid_argument(std::string(key) + " is out of range");
+        }
+        magnitude = magnitude * static_cast<uint64_t>(base) + digit;
+    }
+    long long value = 0;
+    if (negative) {
+        value = (magnitude == positive_limit + 1ULL)
+                    ? std::numeric_limits<long long>::min()
+                    : -static_cast<long long>(magnitude);
+    } else {
+        value = static_cast<long long>(magnitude);
+    }
+    if (value < min_value || value > max_value) {
+        throw std::invalid_argument(std::string(key) + " is out of range");
     }
     return value;
 }
 
 double parse_finite_double(std::string_view raw, double min_value, double max_value,
                            const char* key) {
-    const std::string s = unquote(std::string(raw));
+    const std::string s = trim(raw);
     if (s.empty()) throw std::invalid_argument(std::string(key) + " is empty");
-    std::size_t used = 0;
+    std::string_view view = s;
+    if (view.front() == '+') view.remove_prefix(1U);
     double value = 0.0;
-    try {
-        value = std::stod(s, &used);
-    } catch (const std::exception&) {
-        throw std::invalid_argument(std::string(key) + " is not a number");
-    }
-    if (used != s.size() || !std::isfinite(value) || value < min_value || value > max_value) {
+    const auto [ptr, ec] = std::from_chars(view.data(), view.data() + view.size(), value,
+                                           std::chars_format::general);
+    if (view.empty() || ec != std::errc{} || ptr != view.data() + view.size() ||
+        !std::isfinite(value) || value < min_value || value > max_value) {
         throw std::invalid_argument(std::string(key) + " is not a finite in-range number");
     }
     return value;
 }
 
 bool parse_bool_value(std::string_view raw, const char* key) {
-    std::string l = unquote(std::string(raw));
+    std::string l = trim(raw);
     std::transform(l.begin(), l.end(), l.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (l == "true" || l == "1" || l == "yes" || l == "on") return true;
@@ -95,9 +275,8 @@ bool parse_bool_value(std::string_view raw, const char* key) {
     throw std::invalid_argument(std::string(key) + " must be a boolean");
 }
 
-void apply_slave_kv(TopologySlaveSpec& sp, const std::string& key, const std::string& raw_val,
+void apply_slave_kv(TopologySlaveSpec& sp, const std::string& key, const std::string& val,
                     const std::string& base_dir) {
-    const std::string val = unquote(raw_val);
     if (key == "name") {
         sp.name = val;
         sp.servo_cfg.axis_name = val;
@@ -126,13 +305,13 @@ void apply_slave_kv(TopologySlaveSpec& sp, const std::string& key, const std::st
                           std::numeric_limits<int32_t>::max(), "initial_position"));
     } else if (key == "max_velocity_cps") {
         sp.servo_cfg.max_velocity_cps =
-            parse_finite_double(val, 1.0, 4.0e12, "max_velocity_cps");
+            parse_finite_double(val, 1.0, kMaxServoU32Parameter, "max_velocity_cps");
     } else if (key == "max_acceleration_cps2") {
         sp.servo_cfg.max_acceleration_cps2 =
-            parse_finite_double(val, 1.0, 4.0e15, "max_acceleration_cps2");
+            parse_finite_double(val, 1.0, kMaxServoU32Parameter, "max_acceleration_cps2");
     } else if (key == "quick_stop_decel_cps2") {
         sp.servo_cfg.quick_stop_decel_cps2 =
-            parse_finite_double(val, 1.0, 4.0e15, "quick_stop_decel_cps2");
+            parse_finite_double(val, 1.0, kMaxServoU32Parameter, "quick_stop_decel_cps2");
     } else if (key == "following_error_window") {
         sp.servo_cfg.following_error_window = static_cast<uint32_t>(
             parse_integer(val, 0, std::numeric_limits<uint32_t>::max(), "following_error_window"));
@@ -182,14 +361,134 @@ void apply_slave_kv(TopologySlaveSpec& sp, const std::string& key, const std::st
 }
 
 void validate_slave(const TopologySlaveSpec& sp, const std::string& where) {
-    if (sp.servo_cfg.enable_soft_limits &&
-        sp.servo_cfg.soft_limit_min >= sp.servo_cfg.soft_limit_max) {
+    const auto& cfg = sp.servo_cfg;
+    const auto check_u32_parameter = [&where](double value, const char* key) {
+        if (!std::isfinite(value) || value < 1.0 || value > kMaxServoU32Parameter) {
+            throw std::invalid_argument(where + ": " + key +
+                                        " must be within the UDINT range 1..4294967295");
+        }
+    };
+    check_u32_parameter(cfg.max_velocity_cps, "max_velocity_cps");
+    check_u32_parameter(cfg.max_acceleration_cps2, "max_acceleration_cps2");
+    check_u32_parameter(cfg.max_deceleration_cps2, "max_deceleration_cps2");
+    check_u32_parameter(cfg.quick_stop_decel_cps2, "quick_stop_decel_cps2");
+    if (cfg.enable_soft_limits && cfg.soft_limit_min >= cfg.soft_limit_max) {
         throw std::invalid_argument(where + ": soft_limit_min must be less than soft_limit_max");
     }
-    if (sp.servo_cfg.enable_hw_limits &&
-        sp.servo_cfg.hw_limit_neg > sp.servo_cfg.hw_limit_pos) {
-        throw std::invalid_argument(where + ": hw_limit_neg must not exceed hw_limit_pos");
+    if (cfg.enable_hw_limits && cfg.hw_limit_neg >= cfg.hw_limit_pos) {
+        throw std::invalid_argument(where + ": hw_limit_neg must be less than hw_limit_pos");
     }
+    if (cfg.enable_soft_limits &&
+        (cfg.initial_position <= cfg.soft_limit_min ||
+         cfg.initial_position >= cfg.soft_limit_max)) {
+        throw std::invalid_argument(
+            where + ": initial_position must lie strictly inside the enabled soft limits");
+    }
+    if (cfg.enable_hw_limits &&
+        (cfg.initial_position <= cfg.hw_limit_neg ||
+         cfg.initial_position >= cfg.hw_limit_pos)) {
+        throw std::invalid_argument(
+            where + ": initial_position must lie strictly inside the enabled hardware limits");
+    }
+}
+
+// TopologyGraph::add_slave takes std::optional<EsiDevice> by value, so each
+// added slave needs one deep copy of the selected ESI device. Estimate the
+// dynamic bytes before copying and enforce a per-build budget; this prevents
+// a topology with hundreds of slaves sharing a large ESI from amplifying into
+// hundreds of MiB. (Preflight below deliberately passes no ESI copy.)
+constexpr std::uint64_t kMaxBuildEsiCopyBytes = 64ULL * 1024ULL * 1024ULL;
+// Keep the retained EsiFile cache (all devices, selected or not) tighter than
+// the per-build copy budget: a handful of 16 MiB expanded unselected devices
+// is already enough to reproduce the mixed-file OOM amplification.
+constexpr std::uint64_t kMaxParsedEsiCacheBytes = 32ULL * 1024ULL * 1024ULL;
+
+// add_slave() -> CoeObjectDict::load_esi_device() materializes one default
+// byte buffer per dictionary entry from its bit size: (bits + 7) / 8. Count
+// both the object rows and all expanded sub-items as an upper bound so a
+// small ESI with many wide objects cannot multiply by the number of slaves.
+std::uint64_t estimated_esi_device_od_default_bytes(const esi::EsiDevice& device) noexcept {
+    std::uint64_t total = 0U;
+    for (const auto& object : device.objects) {
+        total += (static_cast<std::uint64_t>(object.bit_size) + 7ULL) / 8ULL;
+        for (const auto& sub : object.sub_items) {
+            total += (static_cast<std::uint64_t>(sub.bit_size) + 7ULL) / 8ULL;
+        }
+    }
+    return total;
+}
+
+std::uint64_t estimated_esi_device_copy_bytes(const esi::EsiDevice& device) noexcept {
+    std::uint64_t total = sizeof(esi::EsiDevice);
+    const auto add_string = [&total](const std::string& value) {
+        total += value.size() + 1U;
+    };
+    add_string(device.vendor_name);
+    add_string(device.group_type);
+    add_string(device.name);
+    add_string(device.type_name);
+    add_string(device.physics);
+    total += device.eeprom_config_data.size();
+    for (const auto& fmmu : device.fmmus) total += sizeof(fmmu);
+    for (const auto& sm : device.sync_managers) total += sizeof(sm);
+    const auto add_pdo = [&total, &add_string](const esi::EsiPdo& pdo) {
+        total += sizeof(pdo) + pdo.excludes.size() * sizeof(uint16_t);
+        add_string(pdo.name);
+        for (const auto& entry : pdo.entries) {
+            total += sizeof(entry);
+            add_string(entry.name);
+            add_string(entry.data_type);
+        }
+    };
+    for (const auto& pdo : device.rx_pdos) add_pdo(pdo);
+    for (const auto& pdo : device.tx_pdos) add_pdo(pdo);
+    for (const auto& mode : device.dc_op_modes) {
+        total += sizeof(mode);
+        add_string(mode.name);
+        add_string(mode.desc);
+    }
+    const auto add_subitems =
+        [&total, &add_string](const std::vector<esi::EsiObjectSubItem>& items) {
+            for (const auto& sub : items) {
+                total += sizeof(sub);
+                add_string(sub.name);
+                add_string(sub.type);
+                add_string(sub.default_data);
+                add_string(sub.default_string);
+                add_string(sub.access);
+                add_string(sub.access_restriction);
+                add_string(sub.pdo_mapping);
+            }
+        };
+    for (const auto& type : device.data_types) {
+        total += sizeof(type);
+        add_string(type.name);
+        add_string(type.base_type);
+        add_subitems(type.sub_items);
+    }
+    for (const auto& object : device.objects) {
+        total += sizeof(object);
+        add_string(object.name);
+        add_string(object.type);
+        add_string(object.default_data);
+        add_string(object.default_string);
+        add_string(object.access);
+        add_string(object.pdo_mapping);
+        add_subitems(object.sub_items);
+    }
+    return total;
+}
+
+// The ESI cache retains every parsed EsiFile until build_bus returns. Charge
+// all devices in each file, not only the selected one, to the same build
+// memory budget; a mixed file with a tiny selected device and a huge
+// unselected device must not bypass the per-slave bounds.
+std::uint64_t estimated_esi_file_bytes(const esi::EsiFile& file) noexcept {
+    std::uint64_t total = sizeof(esi::EsiFile) + file.vendor.name.size() + 1U;
+    for (const auto& device : file.devices) {
+        total += estimated_esi_device_copy_bytes(device);
+    }
+    return total;
 }
 
 }  // namespace
@@ -233,7 +532,14 @@ TopologyLoadResult TopologyLoader::parse_string(const std::string& yaml_text,
         res.error = "Topology YAML exceeds the 8 MiB limit";
         return res;
     }
-    std::istringstream iss(yaml_text);
+    std::string yaml_body = yaml_text;
+    if (yaml_body.size() >= 3U &&
+        static_cast<unsigned char>(yaml_body[0]) == 0xEFU &&
+        static_cast<unsigned char>(yaml_body[1]) == 0xBBU &&
+        static_cast<unsigned char>(yaml_body[2]) == 0xBFU) {
+        yaml_body.erase(0U, 3U);
+    }
+    std::istringstream iss(yaml_body);
     std::string raw_line;
     std::string section;
     std::string subsection;
@@ -250,6 +556,9 @@ TopologyLoadResult TopologyLoader::parse_string(const std::string& yaml_text,
         const auto colon = text.find(':');
         if (colon == std::string::npos) {
             throw std::invalid_argument("expected 'key: value'");
+        }
+        if (colon + 1U < text.size() && text[colon + 1U] != ' ' && text[colon + 1U] != '\t') {
+            throw std::invalid_argument("expected whitespace after ':' in 'key: value'");
         }
         key = trim(text.substr(0, colon));
         val = trim(text.substr(colon + 1));
@@ -456,6 +765,12 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
                     std::to_string(TopologyGraph::kMaxTopologySlaves) + " slaves";
         return false;
     }
+    if (bus.slave_count() >
+        TopologyGraph::kMaxTopologySlaves - cfg.slaves.size()) {
+        error_out = "existing bus plus topology would exceed the maximum of " +
+                    std::to_string(TopologyGraph::kMaxTopologySlaves) + " slaves";
+        return false;
+    }
     if (cfg.cycle_time_us == 0U) {
         error_out = "cycle_time_us must be greater than zero";
         return false;
@@ -472,6 +787,28 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
     std::set<std::string> slave_names;
     std::set<uint16_t> station_aliases;
     std::set<uint32_t> serial_numbers;
+    std::vector<uint32_t> effective_serials(cfg.slaves.size(), 0U);
+
+    // Nodes already on the caller's bus participate in the same namespace.
+    // Without this, appending a topology could duplicate an existing name or
+    // reuse serial 1001/alias that a previous build already assigned.
+    for (std::size_t i = 0; i < bus.slave_count(); ++i) {
+        const auto& existing = bus.slave(i);
+        if (!existing.name.empty()) slave_names.insert(existing.name);
+        const uint16_t existing_alias = existing.esc.station_alias();
+        if (existing_alias != 0U) station_aliases.insert(existing_alias);
+        if (existing.esc.sii_image().size() >= 32U) {
+            const auto summary = sii::SiiCompiler::parse(existing.esc.sii_image());
+            if (summary.serial_no != 0U) serial_numbers.insert(summary.serial_no);
+        }
+        if (auto* servo =
+                dynamic_cast<Cia402ServoDevice*>(existing.behavior.get())) {
+            if (servo->config().serial_no != 0U) {
+                serial_numbers.insert(servo->config().serial_no);
+            }
+        }
+    }
+
     for (std::size_t i = 0; i < cfg.slaves.size(); ++i) {
         const auto& sp = cfg.slaves[i];
         if (sp.name.empty() || sp.type.empty()) {
@@ -486,22 +823,50 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
             error_out = "duplicate station_alias " + std::to_string(sp.station_alias);
             return false;
         }
-        if (sp.serial_number != 0U && !serial_numbers.insert(sp.serial_number).second) {
-            error_out = "duplicate serial_number " + std::to_string(sp.serial_number);
+        if (sp.serial_number != 0U) {
+            if (!serial_numbers.insert(sp.serial_number).second) {
+                error_out = "duplicate serial_number " + std::to_string(sp.serial_number);
+                return false;
+            }
+            effective_serials[i] = sp.serial_number;
+        }
+    }
+
+    // Derive omitted serials from the absolute bus index, then skip any
+    // already-used value (existing nodes and explicit config serials).
+    for (std::size_t i = 0; i < cfg.slaves.size(); ++i) {
+        if (effective_serials[i] != 0U) continue;
+        uint64_t candidate = 1001ULL +
+                             static_cast<uint64_t>(bus.slave_count()) + i;
+        while (candidate <= std::numeric_limits<uint32_t>::max() &&
+               serial_numbers.find(static_cast<uint32_t>(candidate)) !=
+                   serial_numbers.end()) {
+            ++candidate;
+        }
+        if (candidate > std::numeric_limits<uint32_t>::max()) {
+            error_out = "no free default serial_number remains for slave[" +
+                        std::to_string(i) + "]";
             return false;
         }
+        effective_serials[i] = static_cast<uint32_t>(candidate);
+        serial_numbers.insert(effective_serials[i]);
     }
 
     struct Prepared {
         const esi::EsiDevice* esi = nullptr;
         std::vector<uint8_t> sii;
+        sii::SiiSummary summary;
+        Cia402ServoConfig servo_cfg;
+        std::string node_name;
     };
     std::vector<Prepared> prepared(cfg.slaves.size());
     std::map<std::string, esi::EsiFile> esi_cache;
     std::uintmax_t total_esi_bytes = 0U;
+    std::uint64_t total_esi_copy_bytes = 0U;
+    std::uint64_t total_parsed_esi_bytes = 0U;
 
-    // Fully validate and compile all ESI/SII inputs before mutating the bus, so
-    // a failure cannot leave a half-built topology behind.
+    // Fully validate and compile all ESI/SII inputs. The temporary graph below
+    // is also completely built before the caller's bus is touched.
     for (std::size_t i = 0; i < cfg.slaves.size(); ++i) {
         const auto& sp = cfg.slaves[i];
         if (sp.type != "cia402_servo" && sp.type != "lexium18me") {
@@ -519,8 +884,7 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
             return false;
         }
 
-        const uint32_t effective_serial =
-            (sp.serial_number != 0U) ? sp.serial_number : static_cast<uint32_t>(1001U + i);
+        const uint32_t effective_serial = effective_serials[i];
         std::error_code canonical_error;
         std::string cache_key = std::filesystem::weakly_canonical(sp.esi_path, canonical_error).string();
         if (canonical_error) cache_key = sp.esi_path;
@@ -539,6 +903,22 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
                 error_out = "Failed to load ESI '" + sp.esi_path + "': " + parsed.error;
                 return false;
             }
+            const std::uint64_t cached_file_bytes =
+                estimated_esi_file_bytes(parsed.file);
+            if (cached_file_bytes >
+                kMaxParsedEsiCacheBytes - total_parsed_esi_bytes) {
+                error_out = "Parsed ESI cache (including unselected devices) for this build "
+                            "exceeds the 32 MiB safety budget";
+                return false;
+            }
+            total_parsed_esi_bytes += cached_file_bytes;
+            if (cached_file_bytes >
+                kMaxBuildEsiCopyBytes - total_esi_copy_bytes) {
+                error_out = "Parsed ESI cache (including unselected devices) for this build "
+                            "exceeds the 64 MiB safety budget";
+                return false;
+            }
+            total_esi_copy_bytes += cached_file_bytes;
             total_esi_bytes += input_size;
             cache_it = esi_cache.emplace(cache_key, std::move(parsed.file)).first;
         }
@@ -546,9 +926,10 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
         const esi::EsiFile& parsed_file = cache_it->second;
         const esi::EsiDevice* selected = nullptr;
         if (!sp.esi_device.empty()) {
-            selected = parsed_file.find_device_by_name(sp.esi_device);
+            std::string selection_error;
+            selected = parsed_file.find_device_unique(sp.esi_device, &selection_error);
             if (!selected) {
-                error_out = "ESI device '" + sp.esi_device + "' not found in '" + sp.esi_path + "'";
+                error_out = selection_error + " in '" + sp.esi_path + "'";
                 return false;
             }
         } else if (parsed_file.devices.size() == 1U) {
@@ -563,6 +944,18 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
             error_out = "Selected ESI device is not usable for Phase 1: " + capability;
             return false;
         }
+        const std::uint64_t copy_bytes = estimated_esi_device_copy_bytes(*selected);
+        const std::uint64_t od_default_bytes =
+            estimated_esi_device_od_default_bytes(*selected);
+        const std::uint64_t copy_budget_remaining =
+            kMaxBuildEsiCopyBytes - total_esi_copy_bytes;
+        if (copy_bytes > copy_budget_remaining ||
+            od_default_bytes > copy_budget_remaining - copy_bytes) {
+            error_out = "EsiDevice copies and OD default-data materialization for this build "
+                        "exceed the 64 MiB safety budget";
+            return false;
+        }
+        total_esi_copy_bytes += copy_bytes + od_default_bytes;
         sii::SiiCompileOptions opts;
         opts.station_alias = sp.station_alias;
         opts.serial_number = effective_serial;
@@ -573,33 +966,110 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
         }
         prepared[i].esi = selected;
         prepared[i].sii = std::move(compiled.image);
-    }
-
-    bus.set_master_wire_delay_ns(cfg.wire_delay_ns);
-    for (std::size_t i = 0; i < cfg.slaves.size(); ++i) {
-        const auto& sp = cfg.slaves[i];
-        const uint32_t effective_serial =
-            (sp.serial_number != 0U) ? sp.serial_number : static_cast<uint32_t>(1001U + i);
+        prepared[i].summary = sii::SiiCompiler::parse(prepared[i].sii);
+        if (!prepared[i].summary.valid || !prepared[i].summary.structure_ok ||
+            !prepared[i].summary.crc_ok) {
+            error_out = "Compiled SII failed validation for slave '" + sp.name + "': " +
+                        prepared[i].summary.error;
+            return false;
+        }
 
         Cia402ServoConfig scfg = sp.servo_cfg;
         if (scfg.axis_name.empty()) {
             scfg.axis_name = sp.name.empty() ? ("axis_" + std::to_string(i)) : sp.name;
         }
-        if (prepared[i].esi != nullptr) {
-            scfg.vendor_id = prepared[i].esi->vendor_id;
-            scfg.product_code = prepared[i].esi->product_code;
-            scfg.revision_no = prepared[i].esi->revision_no;
-        }
+        scfg.vendor_id = selected->vendor_id;
+        scfg.product_code = selected->product_code;
+        scfg.revision_no = selected->revision_no;
         scfg.serial_no = effective_serial;
+        prepared[i].servo_cfg = scfg;
+        prepared[i].node_name = sp.name.empty() ? scfg.axis_name : sp.name;
+    }
 
-        auto behavior = std::make_unique<Cia402ServoDevice>(scfg);
+    const auto verify_applied_sii = [](const SlaveNode& node, const Prepared& p,
+                                       std::string& why) -> bool {
+        if (!node.esc.sii_apply_ok()) {
+            why = "EscCore rejected the compiled SII and did not apply its SM layout";
+            return false;
+        }
+        if (node.esc.sii_image() != p.sii) {
+            why = "EscCore did not retain the compiled SII image";
+            return false;
+        }
+        if (p.summary.sync_managers.size() > EscCore::kMaxSm) {
+            why = "compiled SII declares more than 8 SyncManagers";
+            return false;
+        }
+        if (node.esc.station_alias() != p.summary.station_alias) {
+            why = "compiled SII station alias was not applied";
+            return false;
+        }
+        for (std::size_t sm_idx = 0U; sm_idx < EscCore::kMaxSm; ++sm_idx) {
+            const auto live = node.esc.read_sm(sm_idx);
+            esi::EsiSyncManager expected{};
+            if (sm_idx < p.summary.sync_managers.size()) {
+                expected = p.summary.sync_managers[sm_idx];
+            }
+            if (live.start_addr != expected.start_address ||
+                live.length != expected.default_size ||
+                live.control != expected.control_byte ||
+                live.activate != expected.enable) {
+                why = "compiled SII SyncManager " + std::to_string(sm_idx) +
+                      " was not applied";
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const auto make_behavior = [&prepared, &cfg](std::size_t i) {
+        auto behavior = std::make_unique<Cia402ServoDevice>(prepared[i].servo_cfg);
+        behavior->set_cycle_time_us(cfg.cycle_time_us);
+        return behavior;
+    };
+
+    // Transactional preflight: construct and validate the SII-applied live SM
+    // registers in a temporary graph. This deliberately omits the EsiDevice
+    // and behavior: add_slave takes them by value and a second full copy per
+    // slave would double peak memory. The real add_slave below performs the
+    // one budgeted EsiDevice copy and its behavior initialization.
+    VirtualStepClock preflight_clock(0);
+    TopologyGraph preflight(preflight_clock);
+    preflight.set_master_wire_delay_ns(cfg.wire_delay_ns);
+    for (std::size_t i = 0; i < cfg.slaves.size(); ++i) {
+        auto& node = preflight.add_slave(
+            prepared[i].node_name,
+            nullptr,
+            std::nullopt,
+            prepared[i].sii);
+        node.esc.set_require_dc_sync0_for_op(cfg.slaves[i].require_dc_sync0);
+        node.esc.set_clock_drift_ppm(cfg.slaves[i].clock_drift_ppm);
+        std::string why;
+        if (!verify_applied_sii(node, prepared[i], why)) {
+            error_out = "Preflight SII application failed for slave '" +
+                        prepared[i].node_name + "': " + why;
+            return false;
+        }
+    }
+    preflight.connect_daisy_chain(cfg.wire_delay_ns);
+
+    // The capacity check above makes every add_slave on the real bus
+    // non-throwing; all ESI/SII and register-level checks already passed.
+    bus.set_master_wire_delay_ns(cfg.wire_delay_ns);
+    for (std::size_t i = 0; i < cfg.slaves.size(); ++i) {
         auto& node = bus.add_slave(
-            sp.name.empty() ? scfg.axis_name : sp.name,
-            std::move(behavior),
+            prepared[i].node_name,
+            make_behavior(i),
             std::optional<esi::EsiDevice>(*prepared[i].esi),
-            std::move(prepared[i].sii));
-        node.esc.set_require_dc_sync0_for_op(sp.require_dc_sync0);
-        node.esc.set_clock_drift_ppm(sp.clock_drift_ppm);
+            prepared[i].sii);
+        node.esc.set_require_dc_sync0_for_op(cfg.slaves[i].require_dc_sync0);
+        node.esc.set_clock_drift_ppm(cfg.slaves[i].clock_drift_ppm);
+        std::string why;
+        if (!verify_applied_sii(node, prepared[i], why)) {
+            error_out = "SII application failed for slave '" + prepared[i].node_name +
+                        "': " + why;
+            return false;
+        }
     }
 
     bus.connect_daisy_chain(cfg.wire_delay_ns);

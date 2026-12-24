@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -33,6 +35,7 @@ struct SdoResult {
 
 struct SdoObjectDesc {
     bool ok = false;
+    uint32_t abort_code = 0;  // non-zero when the slave sent an SDO Info Error
     uint16_t index = 0;
     uint16_t data_type = 0;
     uint8_t max_sub = 0;
@@ -42,13 +45,34 @@ struct SdoObjectDesc {
 
 struct SdoEntryDesc {
     bool ok = false;
+    uint32_t abort_code = 0;
     uint16_t index = 0;
     uint8_t sub_index = 0;
+    uint8_t value_info = 0;
     uint16_t data_type = 0;
     uint16_t bit_length = 0;
     uint16_t obj_access = 0;
     std::string name;
 };
+
+// Result of the CoE SDO Information Get OD List service.  For ListType 0 the
+// reply is not an index array: ok is true, indices stays empty and counts[] is
+// filled with the five object counts (all, RxPDO-mappable, TxPDO-mappable,
+// stored for replacement, startup parameters).
+struct SdoOdListResult {
+    bool ok = false;
+    uint32_t abort_code = 0;
+    std::vector<uint16_t> indices;
+    std::array<uint16_t, 5> counts{};
+    [[nodiscard]] std::size_t size() const noexcept { return indices.size(); }
+    [[nodiscard]] bool empty() const noexcept { return indices.empty(); }
+    auto begin() noexcept { return indices.begin(); }
+    auto end() noexcept { return indices.end(); }
+    auto begin() const noexcept { return indices.begin(); }
+    auto end() const noexcept { return indices.end(); }
+    [[nodiscard]] const std::vector<uint16_t>& data() const noexcept { return indices; }
+};
+using SdoInfoOdListResult = SdoOdListResult;
 
 // Lightweight C++ EtherCAT Master for deterministic L1/L2 testing over any ITransport.
 class MiniMaster {
@@ -106,9 +130,20 @@ public:
                          uint16_t sm1_addr = 0U,
                          uint16_t sm1_size = 0U);
 
+    // Clear the per-station expected mailbox counter after a deliberate peer
+    // restart/replacement (normal replies must otherwise increment 1..7).
+    void reset_mailbox_counters() noexcept { last_rx_counter_.clear(); }
+
     // CoE SDO Information Service
-    std::vector<uint16_t> sdo_info_od_list(uint16_t station_addr,
-                                           uint16_t list_type = 1U,
+    SdoOdListResult sdo_info_od_list(uint16_t station_addr,
+                                     uint16_t list_type = 1U,
+                                     uint16_t sm0_addr = 0U,
+                                     uint16_t sm0_size = 0U,
+                                     uint16_t sm1_addr = 0U,
+                                     uint16_t sm1_size = 0U);
+
+    // Convenience wrapper for the ListType 0 object-quantity response.
+    SdoOdListResult sdo_info_object_counts(uint16_t station_addr,
                                            uint16_t sm0_addr = 0U,
                                            uint16_t sm0_size = 0U,
                                            uint16_t sm1_addr = 0U,
@@ -160,6 +195,9 @@ private:
     int recv_timeout_ms_ = 500;
     uint8_t dg_idx_ = 0;
     uint8_t mbx_cnt_ = 0;
+    // Last accepted SM1 mailbox counter per station (used to reject replayed
+    // or zero-counter mailbox responses).
+    std::map<uint16_t, uint8_t> last_rx_counter_;
 };
 
 }  // namespace simucat::sim

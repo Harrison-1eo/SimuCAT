@@ -41,6 +41,13 @@ add_subdirectory(libs/ecat_sii)
 add_subdirectory(libs/ecat_sim)
 add_subdirectory(apps/simucat_cli)
 
+# Export the language requirement as part of the installed interface.  A
+# directory-level CMAKE_CXX_STANDARD is deliberately not propagated to CMake
+# consumers of the installed targets.
+foreach(simucat_public_target IN ITEMS ecat_proto ecat_esi ecat_sii ecat_sim)
+    target_compile_features(${simucat_public_target} PUBLIC cxx_std_20)
+endforeach()
+
 install(TARGETS ecat_proto ecat_esi ecat_sii ecat_sim
         EXPORT SimuCATTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
@@ -51,7 +58,13 @@ install(DIRECTORY libs/ecat_sii/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 install(DIRECTORY libs/ecat_sim/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY devices/ DESTINATION ${CMAKE_INSTALL_DATADIR}/simucat/devices)
 install(FILES README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md
+        PHASE1_AUDIT_REPORT.md simucat_design_manual.md
+        docs/hardware-verification.md
+        docs/real-probe-hold-2026-12-25.log
+        docs/real-probe-step1000-2026-12-25.log
         DESTINATION ${CMAKE_INSTALL_DOCDIR})
+# Keep source-relative documentation links working in installed trees too.
+install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
 install(EXPORT SimuCATTargets
         FILE SimuCATTargets.cmake
         NAMESPACE simucat::

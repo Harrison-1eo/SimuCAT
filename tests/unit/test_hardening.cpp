@@ -187,7 +187,7 @@ TEST_CASE("Server-driven loopback refuses wrong UDP source after peer pinning") 
     sim::UdpTransport receiver;
     sim::UdpTransport sender;
     sim::UdpTransport attacker;
-    REQUIRE(receiver.open("127.0.0.1", 0U, "", 0U, false));
+    REQUIRE(receiver.open("127.0.0.1", 0U, "", 0U, false, true));
     REQUIRE(sender.open("127.0.0.1", 0U, "127.0.0.1", receiver.bound_port(), false));
     REQUIRE(attacker.open("127.0.0.1", 0U, "127.0.0.1", receiver.bound_port(), false));
 

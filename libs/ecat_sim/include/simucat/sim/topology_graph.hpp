@@ -38,8 +38,6 @@ struct SlaveNode {
     CoeEngine coe;
     std::unique_ptr<IDeviceBehavior> behavior;
 
-    std::array<PortConnection, 4> ports{};
-
     explicit SlaveNode(uint16_t idx, std::string node_name);
     SlaveNode(const SlaveNode&) = delete;
     SlaveNode& operator=(const SlaveNode&) = delete;
@@ -49,7 +47,20 @@ struct SlaveNode {
     void wire_internal_callbacks(ISimClock& clock);
     void run_device_cycle(double dt_sec);
 
+    // Port connections are read-only from outside TopologyGraph.  Mutating
+    // them directly would also bypass the routing-timing cache invalidation;
+    // use TopologyGraph::connect() instead.
+    [[nodiscard]] const PortConnection& port_connection(uint8_t port) const noexcept {
+        return ports[port];
+    }
+    [[nodiscard]] const std::array<PortConnection, 4>& port_connections() const noexcept {
+        return ports;
+    }
+
 private:
+    friend class TopologyGraph;
+    std::array<PortConnection, 4> ports{};
+    ISimClock* clock_ = nullptr;
     uint64_t last_freerun_ns_ = 0;
     bool has_freerun_ts_ = false;
 };
@@ -104,15 +115,31 @@ public:
     [[nodiscard]] uint64_t pcap_write_errors() const noexcept {
         return pcap_write_errors_.load(std::memory_order_relaxed);
     }
+    // Number of frames that serve_transport could not send back to the
+    // transport.  Kept as a counter so event-loop owners can detect a dead
+    // link without changing serve_transport's established void signature.
+    [[nodiscard]] uint64_t send_errors() const noexcept {
+        return send_errors_.load(std::memory_order_relaxed);
+    }
+    // Copy of the last send/transport failure recorded by serve_transport
+    // (empty if none).  TopologyGraph remains single-threaded: read this after
+    // joining the serve thread.  serve_transport clears the previous error on
+    // entry so callers never observe a stale failure from an earlier session.
+    [[nodiscard]] std::string last_error() const { return last_error_; }
+    // Diagnostic: number of routing/Dijkstra cache rebuilds.  It changes only
+    // on topology mutation, never once per frame.
+    [[nodiscard]] uint64_t routing_cache_rebuilds() const noexcept {
+        return routing_cache_rebuilds_;
+    }
 
 private:
-    void forward_frame(std::size_t slave_idx,
-                       uint8_t in_port,
-                       proto::FrameView& view,
-                       bool has_bwr_0900,
-                       uint64_t& time_cursor_ns,
-                       std::vector<uint8_t>& visited_port_mask,
-                       std::size_t hops_remaining);
+    void rebuild_routing_cache();
+    [[nodiscard]] uint64_t forward_frame(std::size_t slave_idx,
+                                         uint8_t in_port,
+                                         proto::FrameView& view,
+                                         bool has_bwr_0900,
+                                         uint64_t root_arrival_ns,
+                                         std::size_t hops_remaining);
 
     ISimClock& clock_;
     proto::PcapRecorder* pcap_ = nullptr;
@@ -120,8 +147,16 @@ private:
     std::vector<std::unique_ptr<SlaveNode>> slaves_;
     std::atomic<uint64_t> frames_processed_{0};
     std::atomic<uint64_t> pcap_write_errors_{0};
+    std::atomic<uint64_t> send_errors_{0};
+    std::string last_error_;
     uint64_t last_step_time_ns_ = 0;
     bool has_step_time_ = false;
+    // Directed (slave, ingress-port) shortest arrival distances and per-slave
+    // earliest processing distances are rebuilt only when the graph changes.
+    bool routing_dirty_ = true;
+    uint64_t routing_cache_rebuilds_ = 0U;
+    std::vector<uint64_t> state_distance_cache_;
+    std::vector<uint64_t> processing_distance_cache_;
 };
 
 }  // namespace simucat::sim

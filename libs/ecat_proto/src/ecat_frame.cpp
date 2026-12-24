@@ -142,6 +142,13 @@ bool FrameBuilder::append_raw_datagram(Command cmd,
     }
 
     const std::size_t offset = payload_buf_.size();
+    // Strong exception guarantee: reserve both containers before changing
+    // either logical size.  If the second allocation throws, the builder is
+    // still exactly the state it had before this call (the first reserve only
+    // changes capacity).  Pushing the offset before growing payload_buf_ could
+    // otherwise leave an offset record pointing beyond the payload buffer.
+    dgram_offsets_.reserve(dgram_offsets_.size() + 1U);
+    payload_buf_.reserve(offset + needed);
     dgram_offsets_.push_back(offset);
     payload_buf_.resize(offset + needed, 0U);
 

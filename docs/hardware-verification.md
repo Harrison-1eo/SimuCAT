@@ -1,105 +1,125 @@
 # RK3588 / Lexium 18ME hardware verification notes
 
-Date: 2026-12-23.  Board: `topeet` (RK3588), Linux 5.10.198 PREEMPT_RT aarch64,
-EtherCAT interface `eth2`, IgH EtherCAT master 1.6.0, three Schneider Electric
-Lexium 18ME drives (`LXM18ME_EtherCAT`).
+Board: `rk3588-4eth` (topeet), Linux 5.10.198 PREEMPT_RT aarch64, EtherCAT NIC
+`eth2`, IgH EtherCAT Master 1.6.0 and three Schneider Electric Lexium 18ME
+drives.  The final verification was re-run on 2026-12-25 against the hardened
+probe in this repository.
 
-## Read-only discovery
+## Safe procedure
 
-With the IgH master active, `ethercat slaves` showed three PREOP slaves.  The
-identity and SII values were:
+1. Keep the machine in a known safe state and keep the machine's STO/safety
+   circuit authoritative.  The probe is a bench tool, not a safety device.
+2. No-enable discovery is the default: `simucat_probe eth2`.  SOEM configures
+   station addresses/mailboxes and requests PREOP so SDO reads are possible;
+   it never enables an axis or writes process data.  Discovery is not a claim
+   of zero register writes.
+3. An enabling run requires `--hold` or `--step N` **and**
+   `--confirm-enable`.  The probe verifies exactly three LXM18ME
+   identities (vendor/product/revision), a 12 B RxPDO / 28 B TxPDO layout,
+   the 6502h CSP bit and the 6061h CSP mode display before any enable.
+4. `--step N` is limited to ±10000 counts and is checked against the drive's
+   607Dh software limits before enabling.  It is not a general-purpose motion
+   utility.
+5. The probe restores each axis's original C13.05, 1C32:1 and 1C33:1 values.
+   Keep the emergency-stop accessible throughout the bench run.
+
+The probe is built against the pinned SOEM v1.4.0 source.  For the board used
+here it was cross-built with `aarch64-linux-gnu-gcc` and the static SOEM
+library; it requires no real-time patches, but it is not a hard-real-time
+master.
+
+## No-enable discovery
+
+With IgH active, `ethercat slaves` / `ethercat slaves -v` reported the three
+drives in PREOP with the same identities and process images.  After stopping
+IgH, bringing `eth2` up and running the SOEM probe in no-enable discovery mode:
 
 - Vendor `0x00000BC6`, product `0x00096041`, revision `0x00000001`.
+- Three slaves, 12-byte outputs and 28-byte inputs per drive.
 - SM0 `0x1000/256`, SM1 `0x1400/256`, SM2 `0x1800/12`, SM3 `0x1C00/28`.
-- `1C12:1 = 1701h`, `1C13:1 = 1B01h`.
-- `1C32:4 = 4`, `1C33:4 = 4` (DC sync supported).
-- `C13.05` (`2013h:06`) = 1 (vendor "sync 1", strict host-jitter mode).
+- 1C32:1 and 1C33:1 were `2` (DC SYNC0); C13.05 (2013h:06) was `1` on all
+  three drives.
+- All three returned `6502h = 0x3AD`; bit 7 (`0x80`) is CSP per
+  IEC 61800-7-201 (mode N maps to bit N-1), along with PP/PV/TQ/HM/CSV/CST
+  while IP (bit 6) is clear.  The simulator advertises only CSP (`0x80`).
 
-After stopping `ethercat.service` and loading SOEM v1.4.0 on `eth2`, the
-unmodified `slaveinfo -map -sdo` command found the same three drives and
-reported the exact 96-bit output / 224-bit input process images, SMs and PDO
-names.  This matches the project-authored reference fixture
-`devices/esi/lexium18me_reference.xml` (not a redistributed vendor document).
+One transient read during earlier bus resets returned `6502h = 0x00000002`
+on axis 0.  Repeated reads and a full re-scan returned `0x3AD` on all axes.
+The probe therefore fails closed by default.  For a known drive-firmware
+quirk an operator can pass the explicit `--allow-mode-quirk`; it still checks
+the 6061h displayed mode after selecting CSP before enabling.
 
-## Real LP/PDO and DC quirks found during the probe
+## Successful hold run (2026-12-25)
 
-The first SOEM attempts entered OP but failed on the first cyclic step with
-`AL status 0x0027` (Freerun not supported), then `0x8700` (sync error) after
-changing sync parameters.  The following settings/sequence were required on
-the real drives:
+Command:
 
-1. `1C32:1 = 2` and `1C33:1 = 2` (DC SYNC mode rather than SM/free-run).
-   These were written in PREOP.  With `1C32:1=2`, leaving PREOP without an
-   already-active DC caused `AL 0x0030` (invalid DC sync configuration).
-2. Vendor parameter `C13.05` (`2013h:06`) = 2 for the non-real-time Linux
-   test host.  The manual defines 1 as strict sync for <1 µs host jitter and 2
-   as sync for >1 µs host jitter.  The probe restores the factory value 1 at
-   exit.
-3. Arm DC before `SOEM ec_config_map()` requests SAFEOP, then re-apply the
-   alignment in SAFEOP.  The three slaves need one **common** SYNC0 start
-   time; SOEM `ec_dcsync0()` computes starts from sequentially read clocks and
-   can otherwise leave them one millisecond apart.  The probe disables the
-   comparators (`0x0981`), writes the common `0x0990` start and cycle, and
-   re-enables `0x0981=3`.
-4. A drive left in a fault by an earlier run must receive a controlword bit 7
-   rising edge (0x0080 then 0x0000) before the 0x0006→0x0007→0x000F enable
-   sequence.  Otherwise the old `0x8700` persists and is easy to mistake for
-   a new error.
-5. Use an absolute 1 ms timer (`clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)`)
-   for the cycle loop and wait until SYNC0 is active before asking for OP.
-
-`tests/integration/soem_lexium3_probe.c` implements these rules and default
-behavior is **hold current position** (`--step` is limited to ±10000 counts; the
-probe was exercised with `--step 1000`).
-
-## Successful result
-
-With the above sequence, all three real drives reached OPERATIONAL and enabled:
-
-```
-initial positions: 827 831 485
-final: axis0[sw=0x1637 pos=1023 err=0x0000]
-       axis1[sw=0x1637 pos=957  err=0x0000]
-       axis2[sw=0x1637 pos=444  err=0x0000]
+```text
+simucat_probe eth2 --hold --confirm-enable
 ```
 
-All three reported statusword `0x1637` (OperationEnabled, no error) while DC
-SYNC0 was running at 1 ms.  A bounded ±1000-count CSP step was exercised and
-all axes remained at `0x1637` with `Err=0x0000`; the preserved logs are
-`docs/real-probe-hold20.log`, `docs/real-probe-hold-2026-12-23.log` and
-`docs/real-probe-step1000-2026-12-23.log`.
+The probe runs its fault-reset sequence before enabling; all three then
+reported `SW=0x1637` (OperationEnabled, no error).  Reported positions changed
+only slightly while holding.  The final pre-stop snapshot was:
 
-On the 2026-12-23 revalidation the freshly compiled current probe returned
-exit 0 for both a pure hold and `--step 1000`.  In the step log the initial
-positions were `2818/1226/564` and the end-of-cycle positions
-`3005/1431/637`; these logs demonstrate CSP motion with no fault, not an
-exact return-to-origin.  After testing the IgH service was restarted and the
-three slaves again enumerated as PREOP.
+```text
+axis0[sw=0x1637 pos=3260 err=0x0000]
+axis1[sw=0x1637 pos=1345 err=0x0000]
+axis2[sw=0x1637 pos=0548 err=0x0000]
+```
 
-## Hardening revalidation
+After a DC-aligned quick stop, every axis reported `SW=0x1650` and error
+`0x0000`; the process exit code was 0.
+The complete probe output, shell-recorded exit status and post-run readback
+metadata are in [`real-probe-hold-2026-12-25.log`](real-probe-hold-2026-12-25.log).
 
-After the protocol/CLI hardening changes, the current probe source was rebuilt
-on the board against the pinned SOEM v1.4.0 source.  The safe hold run reported
-initial `2722/1218/564`, final `2797/1284/514`, all `SW=0x1637`, `Err=0x0000`,
-and exited 0.  The bounded step run also exited 0 with all axes at `0x1637`
-and `Err=0x0000`.  Its complete output is stored in the repository logs above.
-The board was then returned to the original IgH service with three PREOP
-slaves.  These are bench observations on one unit, not a statistical or
-production qualification.
+## Bounded CSP step (2026-12-25)
 
-## Capability word (`6502h`) and cleanup
+Command:
 
-The real drive reports `6502h Supported drive modes = 0x3AD`
-(`0x0200|0x0100|0x0080|0x0020|0x0008|0x0004|0x0001`).  Per IEC 61800-7-201 /
-CiA 402-2, bit `N - 1` corresponds to mode `N`, so bit 7 (`0x80`) is CSP
-(mode 8) and is properly set on the real drive (bit 6 = `0x40` is IP mode 7,
-which the Lexium 18ME does not support).  Accordingly, the Phase 1 simulator
-declares `6502h = 0x80` (CSP only).  The real drive also returns `203Fh` as a
-16-bit unsigned integer (`uint16`) rather than 32-bit, which the simulator and
-probe both match.
+```text
+simucat_probe eth2 --step 1000 --confirm-enable
+```
 
-After hardware testing, `C13.05` was restored to factory value 1.  IgH was
-started again and `ethercat slaves` / a bus rescan reported the original three
-`LXM18ME_EtherCAT` slaves in PREOP.  No motion test was run against a loaded
-machine; the probe only held position or applied a tiny ±1000-count command on
-the bench.
+Initial positions were `3304 / 1294 / 612`; the pre-command step baseline was
+`3335 / 1353 / 543`, observed ranges from that baseline were `3332..3494`,
+`1352..1508`, `538..701`, and the final held positions were `3453 / 1461 / 669`
+(`SW=0x1637`, error `0x0000`).  The probe anchors its acceptance window at the
+first step-command cycle and requires a directional excursion of at least
+`max(1, |N|/10)` counts (100 counts for this run); the observed peaks were
+159/155/158.  This is a small observed excursion, not a claim that the
+mechanical axis reached the exact commanded offset or returned to the initial
+position.  The quick-stop result
+was again `SW=0x1650`, error `0x0000` and exit code 0.  Its complete probe
+output, shell-recorded exit status and post-run readback are in
+[`real-probe-step1000-2026-12-25.log`](real-probe-step1000-2026-12-25.log).
+Both logs contain a direct readback confirmation that C13.05 and sync settings
+on all axes were restored, and the shell-recorded process exit status.
+
+After the run, the probe read back and verified `C13.05=1`, `1C32:1=2` and
+`1C33:1=2` on all three axes.  IgH was restarted, independently read the same
+values, and enumerated all three slaves as PREOP `LXM18ME_EtherCAT`; the board
+was left in its original service state.
+
+## Process timing lesson from the verification
+
+An SDO read or blocking print between cyclic frames can miss the next SYNC0
+and cause a real `Er74.1` / 0x8700 synchronization fault.  The probe snapshots
+the final feedback inside the cycle, performs the quick-stop ramp on an
+absolute 1 ms schedule, and only then prints diagnostics and restores
+configuration.  A failed first attempt showed exactly this effect; the final
+logs above are from the corrected probe.
+
+The older `real-probe-*.log` files dated 2026-12-23 were produced by an
+earlier probe revision and include an obsolete `6502 bit=no` interpretation.
+They are retained for traceability only and are not evidence for the current
+probe.
+
+## Limits
+
+This is a single bench unit with three drives, not production qualification.
+The probe does not model STO, a real torque loop, motor inertia, brake holding
+torque or a safety-rated controller.  It does not claim hard real-time
+performance.  A few attempts on this non-real-time host produced a 0x8700
+synchronization error; the probe correctly failed closed (exit 1), and those
+attempts were not counted as success.  The final success was captured after
+separately re-running the probe.

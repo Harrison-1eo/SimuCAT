@@ -32,6 +32,24 @@ public:
     virtual void close() = 0;
     [[nodiscard]] virtual bool is_open() const noexcept = 0;
     [[nodiscard]] virtual std::string description() const = 0;
+
+    // Last fatal transport error.  Normal timeouts and packets dropped by a
+    // source/credential filter do not populate this.  The value is reset by a
+    // successful open(), not by close(), so event-loop owners can report why
+    // a transport closed.
+    [[nodiscard]] virtual std::string last_error() const;
+    [[nodiscard]] virtual int last_errno() const noexcept;
+    // Acknowledge a handled per-frame error (for example an oversized
+    // datagram) so the next idle timeout is not mistaken for a new failure.
+    void clear_last_error() const;
+
+protected:
+    void set_last_error(std::string message, int error_number = 0) const;
+
+private:
+    mutable std::mutex error_mutex_;
+    mutable std::string last_error_;
+    mutable int last_errno_ = 0;
 };
 
 // Thread-safe bidirectional in-memory frame queue endpoint pair.
@@ -89,7 +107,10 @@ public:
     UnixSocketTransport() = default;
     ~UnixSocketTransport() override;
 
-    // Binds local_path (unlinking any stale file) and optionally sets default peer_path.
+    // Binds local_path (unlinking only one provably stale socket) and
+    // optionally pins peer_path.  A pinned peer records its socket dev/ino/uid
+    // and must still be that same inode when sending; a replaced pathname is
+    // never followed for a new send.
     bool open(const std::string& local_path, const std::string& peer_path = "");
 
     bool send_frame(std::span<const uint8_t> frame) override;
@@ -104,8 +125,12 @@ private:
     std::string peer_path_;
     bool has_peer_ = false;
     bool peer_pinned_ = false;
+    bool connected_ = false;
     uint64_t local_device_ = 0;
     uint64_t local_inode_ = 0;
+    uint64_t peer_device_ = 0;
+    uint64_t peer_inode_ = 0;
+    uint32_t peer_uid_ = 0;
 };
 
 // EtherCAT-over-UDP transport (default port 0x88A4 = 34980).
@@ -118,26 +143,41 @@ public:
     UdpTransport() = default;
     ~UdpTransport() override;
 
+    // `peer_ip` and `peer_port` must be supplied together.  A bound socket
+    // with neither is fail-closed (packets are discarded) unless the caller
+    // explicitly opts into unauthenticated first-packet discovery with
+    // allow_dynamic_peer=true.  With a configured peer, packets from every
+    // other source are dropped and the peer is never re-pinned.
     bool open(const std::string& bind_ip,
               uint16_t bind_port,
               const std::string& peer_ip = "",
               uint16_t peer_port = 0,
-              bool strip_eth_header = true);
+              bool strip_eth_header = true,
+              bool allow_dynamic_peer = false);
 
     bool send_frame(std::span<const uint8_t> frame) override;
     std::optional<std::size_t> recv_frame(std::span<uint8_t> buffer, int timeout_ms) override;
     void close() override;
     [[nodiscard]] bool is_open() const noexcept override { return fd_ >= 0; }
     [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
+    [[nodiscard]] const std::string& bound_ip() const noexcept { return bound_ip_; }
+    [[nodiscard]] const std::string& peer_ip() const noexcept { return peer_ip_; }
+    [[nodiscard]] uint16_t peer_port() const noexcept { return peer_port_; }
+    [[nodiscard]] bool dynamic_peer_allowed() const noexcept { return allow_dynamic_peer_; }
     [[nodiscard]] std::string description() const override;
 
 private:
     int fd_ = -1;
     uint16_t bound_port_ = 0;
+    std::string bound_ip_;
     bool strip_eth_header_ = true;
     bool has_peer_ = false;
+    bool allow_dynamic_peer_ = false;
+    bool dynamic_peer_pinned_ = false;
     uint32_t peer_addr_be_ = 0;
     uint16_t peer_port_be_ = 0;
+    uint16_t peer_port_ = 0;
+    std::string peer_ip_;
     bool peer_pinned_ = false;
 };
 
@@ -160,7 +200,8 @@ private:
     std::string ifname_;
 };
 
-// Linux AF_PACKET SOCK_RAW transport bound to a veth or physical interface (ETH_P_ALL / 0x88A4).
+// Linux AF_PACKET SOCK_RAW transport bound to a veth or physical interface.
+// It captures ETH_P_ALL (needed for PACKET_OUTGOING) and filters EtherCAT 0x88A4 itself.
 class VethRawTransport final : public ITransport {
 public:
     VethRawTransport() = default;
@@ -175,8 +216,18 @@ public:
 
 private:
     int fd_ = -1;
+    int lock_fd_ = -1;
     int ifindex_ = 0;
     std::string ifname_;
+    // Outgoing AF_PACKET copies are delivered back to every packet socket on
+    // this interface.  Track exactly what this instance transmitted (FIFO) so
+    // its own response copies can be suppressed without dropping locally
+    // generated EtherCAT master requests (which are also PACKET_OUTGOING).
+    // Constraint: a local master sharing the interface must use a distinct
+    // frame/MAC; a byte-identical frame emitted concurrently is inherently
+    // indistinguishable at the AF_PACKET boundary.  Overflow fails closed.
+    std::mutex sent_mutex_;
+    std::deque<std::vector<uint8_t>> sent_frames_;
 };
 #endif
 

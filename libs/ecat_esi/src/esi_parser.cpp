@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -14,6 +17,34 @@
 namespace simucat::esi {
 
 namespace {
+
+// ETG.2000 object/sub-item sizes are exported through a 16-bit CoE field.
+// Keeping the parser limit below that boundary prevents both absurd default
+// data allocations and uint32_t overflow in (bits + 7) / 8 calculations.
+constexpr uint32_t kMaxEsiBitSize = 65535U;
+constexpr unsigned kMaxEsiTypeDepth = 32U;
+constexpr uint32_t kMaxEsiArrayElements = 256U;
+constexpr std::size_t kMaxExpandedSubitems = 65536U;
+// Even with the per-item 65535-bit cap, 65536 exported sub-items could ask
+// the object dictionary for ~512 MiB of zero-initialized default data. Bound
+// that amplification as well (legitimate ESIs are orders of magnitude below).
+constexpr std::uint64_t kMaxExpandedDefaultBytes = 32ULL * 1024ULL * 1024ULL;
+// Sub-item names/types/defaults are deep-copied for every object reference
+// too, so a single 1 MiB Name referenced by hundreds of objects can otherwise
+// multiply into hundreds of MiB without changing the sub-item count.
+constexpr std::uint64_t kMaxExpandedStringBytes = 16ULL * 1024ULL * 1024ULL;
+
+std::uint64_t subitem_string_bytes(const EsiObjectSubItem& item) noexcept {
+    return static_cast<std::uint64_t>(item.name.size()) + item.type.size() +
+           item.default_data.size() + item.default_string.size() + item.access.size() +
+           item.access_restriction.size() + item.pdo_mapping.size();
+}
+
+std::uint64_t subitem_string_bytes(const std::vector<EsiObjectSubItem>& items) noexcept {
+    std::uint64_t total = 0U;
+    for (const auto& item : items) total += subitem_string_bytes(item);
+    return total;
+}
 
 struct EsiError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -73,6 +104,15 @@ uint16_t parse_u16_node(const XmlNode* node, std::string_view what) {
 
 uint8_t parse_u8_node(const XmlNode* node, std::string_view what) {
     return static_cast<uint8_t>(parse_u32_node(node, what, 0xFFU));
+}
+
+uint32_t parse_bit_size_node(const XmlNode* node, std::string_view what) {
+    if (!node) return 0U;
+    const uint64_t v = parse_uint_node(node, what);
+    if (v > kMaxEsiBitSize) {
+        fail("Value for <" + std::string(what) + "> exceeds the 65535-bit safety limit");
+    }
+    return static_cast<uint32_t>(v);
 }
 
 int64_t parse_int_node(const XmlNode* node, std::string_view what) {
@@ -177,13 +217,19 @@ EsiObjectSubItem parse_subitem_node(const XmlNode& node) {
     EsiObjectSubItem item;
     if (const auto* idx = node.child("SubIdx")) {
         item.sub_idx = parse_u8_node(idx, "SubIdx");
+        item.sub_idx_explicit = true;
     } else if (const auto* sub_index_node = node.child("SubIndex")) {
         item.sub_idx = parse_u8_node(sub_index_node, "SubIndex");
+        item.sub_idx_explicit = true;
     }
     item.name = select_name(node, "Name");
     if (const auto* n = node.child("Type")) item.type = n->trimmed_text();
-    if (const auto* n = node.child("BitSize")) item.bit_size = parse_u32_node(n, "BitSize");
+    if (const auto* n = node.child("BitSize")) item.bit_size = parse_bit_size_node(n, "BitSize");
     if (const auto* n = node.child("BitOffs")) item.bit_offset = parse_u32_node(n, "BitOffs");
+    if (item.bit_size != 0U &&
+        item.bit_offset > std::numeric_limits<uint32_t>::max() - item.bit_size) {
+        fail("SubItem BitOffs + BitSize overflows");
+    }
     if (const auto* info = node.child("Info")) {
         item.default_data = default_text_from_info(*info);
         item.default_string = item.default_data;
@@ -241,21 +287,326 @@ std::vector<EsiDataType> parse_data_types(const XmlNode& dict) {
     for (const auto* dt_node : types->children_named("DataType")) {
         EsiDataType dt;
         dt.name = select_name(*dt_node, "Name", true);
-        if (const auto* bs = dt_node->child("BitSize")) dt.bit_size = parse_u32_node(bs, "BitSize");
-        for (const auto* sub : dt_node->children_named("SubItem")) {
-            auto item = parse_subitem_node(*sub);
-            if (!sub->child("SubIdx") && !sub->child("SubIndex")) {
-                item.sub_idx = static_cast<uint8_t>(dt.sub_items.size());
+        if (const auto* base = dt_node->child("BaseType")) {
+            dt.base_type = base->trimmed_text();
+        }
+        if (const auto* bs = dt_node->child("BitSize")) {
+            dt.bit_size = parse_bit_size_node(bs, "BitSize");
+        }
+        if (const auto* array = dt_node->child("ArrayInfo")) {
+            dt.has_array_info = true;
+            if (const auto* lower = array->child("LBound")) {
+                dt.array_lbound = parse_i32_node(lower, "LBound");
             }
-            dt.sub_items.push_back(std::move(item));
+            const auto* elements = array->child("Elements");
+            if (!elements) fail("ArrayInfo is missing <Elements>");
+            const uint64_t count = parse_uint_node(elements, "Elements");
+            if (count == 0U || count > kMaxEsiArrayElements) {
+                fail("ArrayInfo <Elements> is outside the supported 1..256 range");
+            }
+            dt.array_elements = static_cast<uint32_t>(count);
+        }
+        for (const auto* sub : dt_node->children_named("SubItem")) {
+            dt.sub_items.push_back(parse_subitem_node(*sub));
         }
         out.push_back(std::move(dt));
     }
     return out;
 }
 
+std::string default_subindex_name(unsigned idx) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "SubIndex %03u", idx);
+    return std::string(buf);
+}
+
+uint32_t builtin_type_bit_size(std::string_view name) noexcept {
+    if (name == "BOOL" || name == "BOOLEAN") return 1U;
+    if (name == "SINT" || name == "INT8") return 8U;
+    if (name == "INT" || name == "INT16") return 16U;
+    if (name == "DINT" || name == "INT32") return 32U;
+    if (name == "LINT" || name == "INT64") return 64U;
+    if (name == "USINT" || name == "UINT8" || name == "BYTE") return 8U;
+    if (name == "UINT" || name == "UINT16" || name == "WORD") return 16U;
+    if (name == "UDINT" || name == "UINT32" || name == "DWORD") return 32U;
+    if (name == "ULINT" || name == "UINT64") return 64U;
+    if (name == "REAL") return 32U;
+    if (name == "LREAL") return 64U;
+    if (name.size() == 4U && name.starts_with("BIT")) {
+        const char digit = name[3];
+        if (digit >= '1' && digit <= '8') return static_cast<uint32_t>(digit - '0');
+    }
+    return 0U;
+}
+
+struct ResolvedEsiType {
+    uint32_t bit_size = 0;
+    std::string canonical_type;
+    std::vector<EsiObjectSubItem> sub_items;
+    bool is_array = false;
+    int32_t array_lbound = 0;
+    uint32_t array_elements = 0;
+    uint32_t array_element_bits = 0;
+};
+
+// Resolves ETG.2000 DataTypes (BaseType aliases plus ArrayInfo arrays) into
+// real sub-index layouts.  Recursion is bounded and cycles are rejected.
+class EsiTypeResolver {
+public:
+    EsiTypeResolver(const std::vector<EsiDataType>& types, std::size_t& expanded_subitems,
+                    std::uint64_t& expanded_string_bytes)
+        : types_(types),
+          expanded_subitems_(expanded_subitems),
+          expanded_string_bytes_(expanded_string_bytes) {
+        for (std::size_t i = 0; i < types.size(); ++i) {
+            if (!index_.emplace(types[i].name, i).second) {
+                fail("Duplicate DataType name '" + types[i].name + "'");
+            }
+        }
+    }
+
+    const ResolvedEsiType& resolve(std::string_view name) {
+        return resolve_impl(name, 0U);
+    }
+
+    // Transfers ownership of an already-resolved layout to the exported
+    // EsiDataType instead of making another full copy.
+    ResolvedEsiType take(std::string_view name) {
+        auto it = cache_.find(std::string(name));
+        if (it == cache_.end()) {
+            fail("DataType '" + std::string(name) + "' was not resolved");
+        }
+        return std::move(it->second);
+    }
+
+private:
+    void account(std::size_t count, const std::string& what) {
+        if (count > kMaxExpandedSubitems - expanded_subitems_) {
+            fail(what + " exceeds the 65536-entry safety budget");
+        }
+        expanded_subitems_ += count;
+    }
+
+    void account_strings(std::uint64_t bytes, const std::string& what) {
+        if (bytes > kMaxExpandedStringBytes - expanded_string_bytes_) {
+            fail(what + " exceeds the 16 MiB string-byte safety budget");
+        }
+        expanded_string_bytes_ += bytes;
+    }
+
+    const ResolvedEsiType& resolve_impl(std::string_view type_name, unsigned depth) {
+        if (depth > kMaxEsiTypeDepth) {
+            fail("DataType nesting depth exceeds the 32-level safety limit");
+        }
+        const std::string name(type_name);
+        if (const auto cached = cache_.find(name); cached != cache_.end()) {
+            return cached->second;
+        }
+        if (in_progress_.find(name) != in_progress_.end()) {
+            fail("Cyclic DataType reference involving '" + name + "'");
+        }
+        const auto found = index_.find(name);
+        if (found == index_.end()) {
+            ResolvedEsiType leaf;
+            leaf.bit_size = builtin_type_bit_size(name);
+            leaf.canonical_type = name;
+            return cache_.emplace(name, std::move(leaf)).first->second;
+        }
+        in_progress_.insert(name);
+        try {
+            ResolvedEsiType result = build(types_[found->second], depth);
+            auto inserted = cache_.emplace(name, std::move(result));
+            in_progress_.erase(name);
+            return inserted.first->second;
+        } catch (...) {
+            in_progress_.erase(name);
+            throw;
+        }
+    }
+
+    ResolvedEsiType build(const EsiDataType& dt, unsigned depth) {
+        if (dt.bit_size > kMaxEsiBitSize) {
+            fail("DataType '" + dt.name + "' exceeds the 65535-bit safety limit");
+        }
+        if (dt.has_array_info) {
+            if (dt.base_type.empty()) {
+                fail("Array DataType '" + dt.name + "' is missing BaseType");
+            }
+            if (dt.array_elements == 0U || dt.array_elements > kMaxEsiArrayElements) {
+                fail("Array DataType '" + dt.name + "' has an unsupported element count");
+            }
+            if (dt.array_lbound < 0) {
+                fail("Array DataType '" + dt.name + "' has a negative LBound");
+            }
+            const uint64_t last_index = static_cast<uint64_t>(dt.array_lbound) +
+                                        dt.array_elements - 1U;
+            if (last_index > 255U) {
+                fail("Array DataType '" + dt.name + "' exceeds the 8-bit SubIdx range");
+            }
+            if (!dt.sub_items.empty()) {
+                fail("Array DataType '" + dt.name + "' combines ArrayInfo with SubItem elements");
+            }
+            const auto& base = resolve_impl(dt.base_type, depth + 1U);
+            if (base.bit_size == 0U) {
+                fail("Array DataType '" + dt.name + "' has a base type with no bit size");
+            }
+            const uint64_t computed_bits =
+                static_cast<uint64_t>(base.bit_size) * dt.array_elements;
+            if (computed_bits > kMaxEsiBitSize) {
+                fail("Array DataType '" + dt.name + "' exceeds the 65535-bit safety limit");
+            }
+            if (dt.bit_size != 0U && dt.bit_size != computed_bits) {
+                fail("Array DataType '" + dt.name + "' BitSize does not match Elements * base BitSize");
+            }
+            ResolvedEsiType result;
+            result.bit_size = static_cast<uint32_t>(computed_bits);
+            result.canonical_type = base.canonical_type.empty() ? dt.base_type : base.canonical_type;
+            result.is_array = true;
+            result.array_lbound = dt.array_lbound;
+            result.array_elements = dt.array_elements;
+            result.array_element_bits = base.bit_size;
+            account(dt.array_elements,
+                    "DataType '" + dt.name + "' array expansion");
+            const std::uint64_t element_string_bytes =
+                default_subindex_name(static_cast<unsigned>(dt.array_lbound)).size() +
+                result.canonical_type.size();
+            account_strings(element_string_bytes * dt.array_elements,
+                            "DataType '" + dt.name + "' array string expansion");
+            result.sub_items.reserve(dt.array_elements);
+            for (uint32_t i = 0U; i < dt.array_elements; ++i) {
+                const unsigned idx = static_cast<unsigned>(dt.array_lbound) + i;
+                EsiObjectSubItem element;
+                element.sub_idx = static_cast<uint8_t>(idx);
+                element.sub_idx_explicit = true;
+                element.name = default_subindex_name(idx);
+                element.type = result.canonical_type;
+                element.bit_size = base.bit_size;
+                element.bit_offset = static_cast<uint32_t>(
+                    static_cast<uint64_t>(i) * base.bit_size);
+                result.sub_items.push_back(std::move(element));
+            }
+            return result;
+        }
+
+        ResolvedEsiType result;
+        result.canonical_type = dt.name;
+        if (dt.sub_items.empty()) {
+            if (!dt.base_type.empty()) {
+                const auto& base = resolve_impl(dt.base_type, depth + 1U);
+                account(base.sub_items.size(),
+                        "DataType '" + dt.name + "' alias expansion");
+                account_strings(subitem_string_bytes(base.sub_items),
+                                "DataType '" + dt.name + "' alias string expansion");
+                result = base;
+                if (dt.bit_size != 0U) result.bit_size = dt.bit_size;
+                return result;
+            }
+            result.bit_size = dt.bit_size;
+            return result;
+        }
+
+        uint32_t next_idx = 0U;
+        uint64_t derived_bits = 0U;
+        std::vector<EsiObjectSubItem> expanded;
+        expanded.reserve(dt.sub_items.size());
+        for (const auto& raw : dt.sub_items) {
+            const ResolvedEsiType* referenced = nullptr;
+            if (!raw.type.empty()) {
+                referenced = &resolve_impl(raw.type, depth + 1U);
+            }
+            if (referenced != nullptr && referenced->is_array) {
+                if (raw.bit_size != 0U && raw.bit_size != referenced->bit_size) {
+                    fail("SubItem '" + raw.name + "' BitSize does not match its array DataType");
+                }
+                account(referenced->array_elements,
+                        "DataType '" + dt.name + "' nested array expansion");
+                const std::uint64_t element_string_bytes =
+                    default_subindex_name(static_cast<unsigned>(referenced->array_lbound)).size() +
+                    referenced->canonical_type.size() + raw.access.size() +
+                    raw.access_restriction.size() + raw.pdo_mapping.size();
+                account_strings(element_string_bytes * referenced->array_elements,
+                                "DataType '" + dt.name + "' nested array string expansion");
+                for (uint32_t i = 0U; i < referenced->array_elements; ++i) {
+                    const unsigned idx =
+                        static_cast<unsigned>(referenced->array_lbound) + i;
+                    const uint64_t offset = static_cast<uint64_t>(raw.bit_offset) +
+                                            static_cast<uint64_t>(i) *
+                                                referenced->array_element_bits;
+                    if (offset > std::numeric_limits<uint32_t>::max()) {
+                        fail("Array expansion BitOffs overflows");
+                    }
+                    EsiObjectSubItem element;
+                    element.sub_idx = static_cast<uint8_t>(idx);
+                    element.sub_idx_explicit = true;
+                    element.name = default_subindex_name(idx);
+                    element.type = referenced->canonical_type;
+                    element.bit_size = referenced->array_element_bits;
+                    element.bit_offset = static_cast<uint32_t>(offset);
+                    element.access = raw.access;
+                    element.access_restriction = raw.access_restriction;
+                    element.pdo_mapping = raw.pdo_mapping;
+                    expanded.push_back(std::move(element));
+                }
+                continue;
+            }
+
+            account_strings(subitem_string_bytes(raw),
+                            "DataType '" + dt.name + "' sub-item string expansion");
+            EsiObjectSubItem item = raw;
+            if (item.bit_size == 0U && referenced != nullptr) {
+                item.bit_size = referenced->bit_size;
+            }
+            if (!item.sub_idx_explicit) {
+                if (next_idx > 255U) {
+                    fail("DataType '" + dt.name + "' has too many implicit SubIdx values");
+                }
+                item.sub_idx = static_cast<uint8_t>(next_idx);
+                item.sub_idx_explicit = true;
+            }
+            if (static_cast<unsigned>(item.sub_idx) >= next_idx) {
+                next_idx = static_cast<unsigned>(item.sub_idx) + 1U;
+            }
+            if (item.bit_size != 0U &&
+                item.bit_offset > std::numeric_limits<uint32_t>::max() - item.bit_size) {
+                fail("DataType '" + dt.name + "' has a SubItem BitOffs + BitSize overflow");
+            }
+            derived_bits = std::max<uint64_t>(
+                derived_bits,
+                static_cast<uint64_t>(item.bit_offset) + static_cast<uint64_t>(item.bit_size));
+            if (derived_bits > kMaxEsiBitSize) {
+                fail("DataType '" + dt.name + "' exceeds the 65535-bit safety limit");
+            }
+            account(1U, "DataType '" + dt.name + "' sub-item expansion");
+            expanded.push_back(std::move(item));
+        }
+        std::sort(expanded.begin(), expanded.end(),
+                  [](const EsiObjectSubItem& a, const EsiObjectSubItem& b) {
+                      return a.sub_idx < b.sub_idx;
+                  });
+        for (std::size_t i = 1U; i < expanded.size(); ++i) {
+            if (expanded[i - 1U].sub_idx == expanded[i].sub_idx) {
+                fail("DataType '" + dt.name + "' contains duplicate SubIdx " +
+                     std::to_string(static_cast<unsigned>(expanded[i].sub_idx)));
+            }
+        }
+        result.sub_items = std::move(expanded);
+        result.bit_size = dt.bit_size != 0U ? dt.bit_size
+                                            : static_cast<uint32_t>(derived_bits);
+        return result;
+    }
+
+    const std::vector<EsiDataType>& types_;
+    std::size_t& expanded_subitems_;
+    std::uint64_t& expanded_string_bytes_;
+    std::map<std::string, std::size_t> index_;
+    std::map<std::string, ResolvedEsiType> cache_;
+    std::set<std::string> in_progress_;
+};
+
 EsiDevice parse_device_node(const XmlNode& dev_node, const EsiVendor& vendor,
-                            std::size_t& expanded_subitems) {
+                            std::size_t& expanded_subitems,
+                            std::uint64_t& expanded_default_bytes,
+                            std::uint64_t& expanded_string_bytes) {
     EsiDevice dev;
     dev.vendor_id = vendor.id;
     dev.vendor_name = vendor.name;
@@ -345,14 +696,20 @@ EsiDevice parse_device_node(const XmlNode& dev_node, const EsiVendor& vendor,
             }
             if (const auto* n = op->child("CycleTimeSync0")) {
                 mode.cycle_time_sync0 = parse_u32_node(n, "CycleTimeSync0");
-                mode.cycle_time_sync0_factor = parse_u32_attr(*n, "Factor", false);
+                mode.cycle_time_sync0_factor = 1U;
+                if (n->attr("Factor").has_value()) {
+                    mode.cycle_time_sync0_factor = parse_u32_attr(*n, "Factor", true);
+                }
             }
             if (const auto* n = op->child("ShiftTimeSync0")) {
                 mode.shift_time_sync0 = parse_i32_node(n, "ShiftTimeSync0");
             }
             if (const auto* n = op->child("CycleTimeSync1")) {
                 mode.cycle_time_sync1 = parse_u32_node(n, "CycleTimeSync1");
-                mode.cycle_time_sync1_factor = parse_u32_attr(*n, "Factor", false);
+                mode.cycle_time_sync1_factor = 1U;
+                if (n->attr("Factor").has_value()) {
+                    mode.cycle_time_sync1_factor = parse_u32_attr(*n, "Factor", true);
+                }
             }
             if (const auto* n = op->child("ShiftTimeSync1")) {
                 mode.shift_time_sync1 = parse_i32_node(n, "ShiftTimeSync1");
@@ -370,6 +727,7 @@ EsiDevice parse_device_node(const XmlNode& dev_node, const EsiVendor& vendor,
     }
     if (dict) {
         dev.data_types = parse_data_types(*dict);
+        EsiTypeResolver resolver(dev.data_types, expanded_subitems, expanded_string_bytes);
         const auto* objects = dict->child("Objects");
         if (objects) {
             for (const auto* o : objects->children_named("Object")) {
@@ -378,7 +736,7 @@ EsiDevice parse_device_node(const XmlNode& dev_node, const EsiVendor& vendor,
                 else fail("Object is missing <Index>");
                 obj.name = select_name(*o, "Name");
                 if (const auto* n = o->child("Type")) obj.type = n->trimmed_text();
-                if (const auto* n = o->child("BitSize")) obj.bit_size = parse_u32_node(n, "BitSize");
+                if (const auto* n = o->child("BitSize")) obj.bit_size = parse_bit_size_node(n, "BitSize");
                 if (const auto* info = o->child("Info")) {
                     obj.default_data = default_text_from_info(*info);
                     if (const auto* s = info->child("DefaultString")) obj.default_string = s->trimmed_text();
@@ -387,56 +745,184 @@ EsiDevice parse_device_node(const XmlNode& dev_node, const EsiVendor& vendor,
                     parse_access_flags(*flags, obj.access, obj.pdo_mapping);
                 }
 
-                const EsiDataType* dt = nullptr;
-                for (const auto& candidate : dev.data_types) {
-                    if (candidate.name == obj.type) { dt = &candidate; break; }
-                }
-                const auto info_node = o->child("Info");
-                const auto info_subs = info_node ? info_node->children_named("SubItem")
-                                                 : std::vector<const XmlNode*>{};
-                const std::size_t count = std::max(dt ? dt->sub_items.size() : 0U, info_subs.size());
-                // Shared DataTypes are expanded into each referencing object.
-                // Bound the total number of copied sub-items so a small XML
-                // file cannot cause quadratic memory amplification.
-                constexpr std::size_t kMaxExpandedSubitems = 65536U;
-                if (count > kMaxExpandedSubitems - expanded_subitems) {
+                // DataTypes are expanded once (arrays included), then shared
+                // into each referencing Object.  Object Info overrides are
+                // keyed by SubIdx when present; a name match is the fallback
+                // for the common vendor ESI form that omits SubIdx.
+                const auto& resolved_type = resolver.resolve(obj.type);
+                if (resolved_type.sub_items.size() >
+                    kMaxExpandedSubitems - expanded_subitems) {
                     fail("Object sub-item expansion exceeds the 65536-entry safety budget");
                 }
-                expanded_subitems += count;
-                for (std::size_t i = 0; i < count; ++i) {
-                    EsiObjectSubItem sub;
-                    bool explicit_sub_idx = false;
-                    if (dt && i < dt->sub_items.size()) {
-                        sub = dt->sub_items[i];
-                        explicit_sub_idx = true;
-                    }
-                    if (i < info_subs.size()) {
-                        const auto& src = *info_subs[i];
-                        const std::string nm = select_name(src, "Name");
-                        if (!nm.empty()) sub.name = nm;
-                        if (const auto* idx = src.child("SubIdx")) {
-                            sub.sub_idx = parse_u8_node(idx, "SubIdx");
-                            explicit_sub_idx = true;
-                        } else if (const auto* sub_index_node = src.child("SubIndex")) {
-                            sub.sub_idx = parse_u8_node(sub_index_node, "SubIndex");
-                            explicit_sub_idx = true;
-                        }
-                        if (const auto* t = src.child("Type")) sub.type = t->trimmed_text();
-                        if (const auto* bits = src.child("BitSize")) sub.bit_size = parse_u32_node(bits, "BitSize");
-                        if (const auto* offs = src.child("BitOffs")) sub.bit_offset = parse_u32_node(offs, "BitOffs");
-                        if (const auto* flags = src.child("Flags")) {
-                            parse_access_flags(*flags, sub.access, sub.pdo_mapping, &sub.access_restriction);
-                        }
-                        if (const auto* info = src.child("Info")) {
-                            const auto d = default_text_from_info(*info);
-                            if (!d.empty()) sub.default_data = d;
-                        }
-                    }
-                    if (!explicit_sub_idx) sub.sub_idx = static_cast<uint8_t>(i);
-                    obj.sub_items.push_back(std::move(sub));
+                const std::uint64_t base_string_bytes =
+                    subitem_string_bytes(resolved_type.sub_items);
+                if (base_string_bytes > kMaxExpandedStringBytes - expanded_string_bytes) {
+                    fail("Object sub-item Name/Type/DefaultData expansion exceeds the "
+                         "16 MiB string-byte safety budget");
                 }
+                obj.sub_items = resolved_type.sub_items;
+                expanded_string_bytes += base_string_bytes;
+                expanded_subitems += resolved_type.sub_items.size();
+                const std::size_t base_subitem_count = obj.sub_items.size();
+                const auto info_node = o->child("Info");
+                if (info_node) {
+                    unsigned info_ordinal = 0U;
+                    for (const auto* src : info_node->children_named("SubItem")) {
+                        EsiObjectSubItem parsed = parse_subitem_node(*src);
+                        const std::string nm = select_name(*src, "Name");
+                        bool matched = false;
+                        if (parsed.sub_idx_explicit) {
+                            for (auto& existing : obj.sub_items) {
+                                if (existing.sub_idx == parsed.sub_idx) {
+                                    const auto* bits = src->child("BitSize");
+                                    const auto* offs = src->child("BitOffs");
+                                    if (!nm.empty()) existing.name = nm;
+                                    if (const auto* t = src->child("Type")) existing.type = t->trimmed_text();
+                                    if (bits) existing.bit_size = parse_bit_size_node(bits, "BitSize");
+                                    if (offs) existing.bit_offset = parse_u32_node(offs, "BitOffs");
+                                    if (!parsed.default_data.empty()) existing.default_data = parsed.default_data;
+                                    if (!parsed.default_string.empty()) existing.default_string = parsed.default_string;
+                                    if (const auto* flags = src->child("Flags")) {
+                                        parse_access_flags(*flags, existing.access, existing.pdo_mapping,
+                                                           &existing.access_restriction);
+                                    }
+                                    if (existing.bit_size != 0U &&
+                                        existing.bit_offset >
+                                            std::numeric_limits<uint32_t>::max() - existing.bit_size) {
+                                        fail("Object SubItem BitOffs + BitSize overflows");
+                                    }
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        } else if (!nm.empty()) {
+                            std::size_t name_match_count = 0U;
+                            for (const auto& existing : obj.sub_items) {
+                                if (existing.name == nm) ++name_match_count;
+                            }
+                            if (name_match_count == 1U) {
+                                for (auto& existing : obj.sub_items) {
+                                    if (existing.name == nm) {
+                                        if (const auto* t = src->child("Type")) existing.type = t->trimmed_text();
+                                        if (const auto* bits = src->child("BitSize")) {
+                                            existing.bit_size = parse_bit_size_node(bits, "BitSize");
+                                        }
+                                        if (const auto* offs = src->child("BitOffs")) {
+                                            existing.bit_offset = parse_u32_node(offs, "BitOffs");
+                                        }
+                                        if (!parsed.default_data.empty()) existing.default_data = parsed.default_data;
+                                        if (!parsed.default_string.empty()) existing.default_string = parsed.default_string;
+                                        if (const auto* flags = src->child("Flags")) {
+                                            parse_access_flags(*flags, existing.access, existing.pdo_mapping,
+                                                               &existing.access_restriction);
+                                        }
+                                        if (existing.bit_size != 0U &&
+                                            existing.bit_offset >
+                                                std::numeric_limits<uint32_t>::max() - existing.bit_size) {
+                                            fail("Object SubItem BitOffs + BitSize overflows");
+                                        }
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if (info_ordinal < obj.sub_items.size()) {
+                            auto& existing = obj.sub_items[info_ordinal];
+                            if (const auto* t = src->child("Type")) existing.type = t->trimmed_text();
+                            if (const auto* bits = src->child("BitSize")) {
+                                existing.bit_size = parse_bit_size_node(bits, "BitSize");
+                            }
+                            if (const auto* offs = src->child("BitOffs")) {
+                                existing.bit_offset = parse_u32_node(offs, "BitOffs");
+                            }
+                            if (!parsed.default_data.empty()) existing.default_data = parsed.default_data;
+                            if (!parsed.default_string.empty()) existing.default_string = parsed.default_string;
+                            if (const auto* flags = src->child("Flags")) {
+                                parse_access_flags(*flags, existing.access, existing.pdo_mapping,
+                                                   &existing.access_restriction);
+                            }
+                            matched = true;
+                        }
+                        ++info_ordinal;
+                        if (matched) continue;
+
+                        // Extra Info entries are real dictionary entries too.
+                        // Keep them, with a unique SubIdx, instead of dropping
+                        // them or merging over an unrelated positional entry.
+                        if (!parsed.sub_idx_explicit) {
+                            bool used[256] = {};
+                            for (const auto& existing : obj.sub_items) used[existing.sub_idx] = true;
+                            unsigned next = 0U;
+                            for (const auto& existing : obj.sub_items) {
+                                next = std::max(next, static_cast<unsigned>(existing.sub_idx) + 1U);
+                            }
+                            if (next > 255U) {
+                                next = 0U;
+                                while (next <= 255U && used[next]) ++next;
+                            }
+                            if (next > 255U) {
+                                fail("Object '" + obj.name + "' has no free SubIdx for Info/SubItem");
+                            }
+                            parsed.sub_idx = static_cast<uint8_t>(next);
+                            parsed.sub_idx_explicit = true;
+                        }
+                        obj.sub_items.push_back(std::move(parsed));
+                    }
+                }
+                std::sort(obj.sub_items.begin(), obj.sub_items.end(),
+                          [](const EsiObjectSubItem& a, const EsiObjectSubItem& b) {
+                              return a.sub_idx < b.sub_idx;
+                          });
+                for (std::size_t i = 1U; i < obj.sub_items.size(); ++i) {
+                    if (obj.sub_items[i - 1U].sub_idx == obj.sub_items[i].sub_idx) {
+                        fail("Object '" + obj.name + "' contains duplicate SubIdx " +
+                             std::to_string(static_cast<unsigned>(obj.sub_items[i].sub_idx)));
+                    }
+                }
+                const std::uint64_t final_string_bytes =
+                    subitem_string_bytes(obj.sub_items);
+                if (final_string_bytes >= base_string_bytes) {
+                    const std::uint64_t extra_bytes = final_string_bytes - base_string_bytes;
+                    if (extra_bytes > kMaxExpandedStringBytes - expanded_string_bytes) {
+                        fail("Object Info/SubItem Name/Type/DefaultData expansion exceeds the "
+                             "16 MiB string-byte safety budget");
+                    }
+                    expanded_string_bytes += extra_bytes;
+                } else {
+                    expanded_string_bytes -= base_string_bytes - final_string_bytes;
+                }
+                // Extra Info/SubItem entries are copied into the object too;
+                // the shared DataType entries were charged before the copy.
+                const std::size_t extra_subitems =
+                    obj.sub_items.size() - base_subitem_count;
+                if (extra_subitems > kMaxExpandedSubitems - expanded_subitems) {
+                    fail("Object sub-item expansion exceeds the 65536-entry safety budget");
+                }
+                expanded_subitems += extra_subitems;
+                std::uint64_t default_bytes = 0U;
+                if (obj.sub_items.empty()) {
+                    default_bytes = (static_cast<std::uint64_t>(obj.bit_size) + 7ULL) / 8ULL;
+                } else {
+                    for (const auto& sub : obj.sub_items) {
+                        default_bytes +=
+                            (static_cast<std::uint64_t>(sub.bit_size) + 7ULL) / 8ULL;
+                    }
+                }
+                if (default_bytes > kMaxExpandedDefaultBytes - expanded_default_bytes) {
+                    fail("Object default data allocation exceeds the 32 MiB safety budget");
+                }
+                expanded_default_bytes += default_bytes;
                 dev.objects.push_back(std::move(obj));
             }
+        }
+        // Resolve every DataType (including unreferenced arrays and aliases)
+        // under the same global budget, then move the cached layout into the
+        // exported record instead of making two additional full copies.
+        for (const auto& dt : dev.data_types) (void)resolver.resolve(dt.name);
+        for (auto& dt : dev.data_types) {
+            ResolvedEsiType resolved = resolver.take(dt.name);
+            dt.bit_size = resolved.bit_size;
+            dt.sub_items = std::move(resolved.sub_items);
         }
     }
 
@@ -552,31 +1038,204 @@ const EsiDevice* EsiFile::find_device(uint32_t product_code, uint32_t revision_n
     return nullptr;
 }
 
-const EsiDevice* EsiFile::find_device_by_name(std::string_view name) const noexcept {
+const EsiDevice* EsiFile::find_device_unique(std::string_view selector,
+                                             std::string* error_out) const {
+    selector = trim_view(selector);
+    bool name_only = false;
+    bool type_only = false;
+    if (selector.starts_with("name:")) {
+        name_only = true;
+        selector.remove_prefix(5U);
+        selector = trim_view(selector);
+    } else if (selector.starts_with("type:")) {
+        type_only = true;
+        selector.remove_prefix(5U);
+        selector = trim_view(selector);
+    }
+    const EsiDevice* match = nullptr;
+    std::size_t matches = 0U;
     for (const auto& d : devices) {
-        if (d.name == name || d.type_name == name) {
-            return &d;
+        const bool hit = name_only
+                             ? d.name == selector
+                             : type_only ? d.type_name == selector
+                                         : (d.name == selector || d.type_name == selector);
+        if (hit) {
+            match = &d;
+            ++matches;
+        }
+    }
+    if (matches == 1U) return match;
+    if (error_out != nullptr) {
+        if (matches > 1U) {
+            *error_out = "ambiguous ESI device selector '" + std::string(selector) +
+                         "' matches " + std::to_string(matches) + " devices";
+        } else {
+            *error_out = "ESI device selector '" + std::string(selector) + "' not found";
         }
     }
     return nullptr;
 }
 
+const EsiDevice* EsiFile::find_device_by_name(std::string_view name) const noexcept {
+    // Fail closed on duplicate names/types and cross-field ambiguity; the
+    // caller must disambiguate with name:/type: (or select another ESI).
+    std::size_t matches = 0U;
+    const EsiDevice* match = nullptr;
+    for (const auto& d : devices) {
+        if (d.name == name || d.type_name == name) {
+            match = &d;
+            ++matches;
+            if (matches > 1U) return nullptr;
+        }
+    }
+    return match;
+}
+
 std::string phase1_device_error(const EsiDevice& device) {
+    if (device.sync_managers.size() > 8U) {
+        return "Phase 1 device defines more than eight SyncManagers";
+    }
     if (device.sync_managers.size() < 4U) {
         return "Phase 1 device requires at least four SyncManagers (mailbox + process data)";
     }
-    bool have_mbox_out = false;
-    bool have_mbox_in = false;
-    bool have_outputs = false;
-    bool have_inputs = false;
-    for (const auto& sm : device.sync_managers) {
-        have_mbox_out = have_mbox_out || sm.type == SyncManagerType::MBoxOut;
-        have_mbox_in = have_mbox_in || sm.type == SyncManagerType::MBoxIn;
-        have_outputs = have_outputs || sm.type == SyncManagerType::Outputs;
-        have_inputs = have_inputs || sm.type == SyncManagerType::Inputs;
+
+    const auto enabled = [](const EsiSyncManager& sm) noexcept {
+        return (sm.enable & 0x01U) != 0U && sm.default_size > 0U;
+    };
+    const auto is_mailbox = [](const EsiSyncManager& sm) noexcept {
+        return (sm.control_byte & 0x03U) == 0x02U;
+    };
+    const auto ecat_writes = [](const EsiSyncManager& sm) noexcept {
+        return (sm.control_byte & 0x0CU) == 0x04U;
+    };
+    const auto range_valid = [](const EsiSyncManager& sm) noexcept {
+        const uint64_t start = sm.start_address;
+        const uint64_t end = start + sm.default_size;
+        return start >= 0x1000ULL && end <= 0x5000ULL && end >= start;
+    };
+
+    static constexpr SyncManagerType kRequiredTypes[4] = {
+        SyncManagerType::MBoxOut, SyncManagerType::MBoxIn,
+        SyncManagerType::Outputs, SyncManagerType::Inputs};
+    static constexpr const char* kRequiredNames[4] = {
+        "MBoxOut", "MBoxIn", "Outputs", "Inputs"};
+    for (std::size_t i = 0U; i < 4U; ++i) {
+        const auto& sm = device.sync_managers[i];
+        if (sm.type != kRequiredTypes[i]) {
+            return "SyncManager " + std::to_string(i) + " must be " + kRequiredNames[i];
+        }
+        if (sm.min_size != 0U && sm.default_size < sm.min_size) {
+            return "SyncManager " + std::to_string(i) +
+                   " DefaultSize is below MinSize";
+        }
+        if (sm.max_size != 0U &&
+            (sm.default_size > sm.max_size ||
+             (sm.min_size != 0U && sm.min_size > sm.max_size))) {
+            return "SyncManager " + std::to_string(i) +
+                   " DefaultSize/MinSize exceeds MaxSize";
+        }
+        if (!enabled(sm)) {
+            return "SyncManager " + std::to_string(i) +
+                   " must be enabled with a non-zero DefaultSize";
+        }
+        if (!range_valid(sm)) {
+            return "SyncManager " + std::to_string(i) +
+                   " lies outside the 0x1000..0x4FFF process data RAM";
+        }
+        if (i < 2U) {
+            if (!is_mailbox(sm)) {
+                return "SyncManager " + std::to_string(i) +
+                       " must use mailbox mode in its ControlByte";
+            }
+            if (ecat_writes(sm) != (i == 0U)) {
+                return "SyncManager " + std::to_string(i) +
+                       " has the wrong mailbox control direction";
+            }
+            if (sm.default_size < 24U) {
+                return "SyncManager " + std::to_string(i) +
+                       " mailbox DefaultSize must be at least 24 bytes";
+            }
+        } else {
+            if (is_mailbox(sm)) {
+                return "SyncManager " + std::to_string(i) +
+                       " process data SM must not use mailbox mode";
+            }
+            if (ecat_writes(sm) != (i == 2U)) {
+                return "SyncManager " + std::to_string(i) +
+                       " has the wrong process data control direction";
+            }
+        }
     }
-    if (!have_mbox_out || !have_mbox_in || !have_outputs || !have_inputs) {
-        return "Phase 1 device requires MBoxOut, MBoxIn, Outputs and Inputs SyncManagers";
+
+    for (std::size_t i = 4U; i < device.sync_managers.size(); ++i) {
+        const auto& sm = device.sync_managers[i];
+        if (!enabled(sm)) continue;
+        if (!range_valid(sm)) {
+            return "SyncManager " + std::to_string(i) +
+                   " lies outside the 0x1000..0x4FFF process data RAM";
+        }
+        switch (sm.type) {
+            case SyncManagerType::MBoxOut:
+            case SyncManagerType::MBoxIn: {
+                if (!is_mailbox(sm)) {
+                    return "SyncManager " + std::to_string(i) +
+                           " mailbox type requires mailbox mode";
+                }
+                const bool outgoing = sm.type == SyncManagerType::MBoxOut;
+                if (ecat_writes(sm) != outgoing || sm.default_size < 24U) {
+                    return "SyncManager " + std::to_string(i) +
+                           " has an invalid mailbox direction or size";
+                }
+                break;
+            }
+            case SyncManagerType::Outputs:
+            case SyncManagerType::Inputs: {
+                const bool output = sm.type == SyncManagerType::Outputs;
+                if (is_mailbox(sm) || ecat_writes(sm) != output) {
+                    return "SyncManager " + std::to_string(i) +
+                           " has an invalid process data mode or direction";
+                }
+                break;
+            }
+            case SyncManagerType::Unused:
+                return "SyncManager " + std::to_string(i) +
+                       " is enabled but declared Unused";
+        }
+    }
+
+    for (std::size_t i = 0U; i < device.sync_managers.size(); ++i) {
+        const auto& a = device.sync_managers[i];
+        if (!enabled(a)) continue;
+        const uint64_t a_end = static_cast<uint64_t>(a.start_address) + a.default_size;
+        for (std::size_t j = 0U; j < i; ++j) {
+            const auto& b = device.sync_managers[j];
+            if (!enabled(b)) continue;
+            const uint64_t b_end = static_cast<uint64_t>(b.start_address) + b.default_size;
+            if (a.start_address < b_end && b.start_address < a_end) {
+                return "SyncManager " + std::to_string(i) + " overlaps SyncManager " +
+                       std::to_string(j) + " in the process data RAM";
+            }
+        }
+    }
+
+    std::uint64_t default_bytes = 0U;
+    for (const auto& object : device.objects) {
+        if (object.bit_size > kMaxEsiBitSize) {
+            return "Object BitSize exceeds the 65535-bit safety limit";
+        }
+        if (object.sub_items.empty()) {
+            default_bytes += (static_cast<std::uint64_t>(object.bit_size) + 7ULL) / 8ULL;
+            continue;
+        }
+        for (const auto& sub : object.sub_items) {
+            if (sub.bit_size > kMaxEsiBitSize) {
+                return "Object SubItem BitSize exceeds the 65535-bit safety limit";
+            }
+            default_bytes += (static_cast<std::uint64_t>(sub.bit_size) + 7ULL) / 8ULL;
+        }
+    }
+    if (default_bytes > kMaxExpandedDefaultBytes) {
+        return "device default data allocation exceeds the 32 MiB safety budget";
     }
     if (device.fmmus.empty()) return "device must define at least one FMMU";
     if (device.rx_pdos.empty() || device.tx_pdos.empty()) {
@@ -585,9 +1244,25 @@ std::string phase1_device_error(const EsiDevice& device) {
     if (device.objects.empty()) return "device must define at least one dictionary object";
     if (!device.mailbox.coe.enabled) return "Phase 1 device requires a CoE mailbox";
     if (device.dc_op_modes.empty()) return "Phase 1 device requires at least one DC operation mode";
+    bool have_usable_dc = false;
+    for (const auto& op : device.dc_op_modes) {
+        if (op.assign_activate == 0U) continue;
+        if (op.cycle_time_sync0_factor > 0xFFFFU ||
+            op.cycle_time_sync1_factor > 0xFFFFU) {
+            continue;
+        }
+        if (op.cycle_time_sync0 == 0U && op.cycle_time_sync0_factor == 0U) continue;
+        have_usable_dc = true;
+        break;
+    }
+    if (!have_usable_dc) {
+        return "Phase 1 device requires a DC operation mode with non-zero AssignActivate "
+               "and a usable Sync0 cycle";
+    }
 
-    const auto validate_pdos = [&device](const std::vector<EsiPdo>& pdos,
-                                         bool rx) -> std::string {
+    std::set<uint16_t> pdo_indices;
+    const auto validate_pdos = [&device, &pdo_indices](const std::vector<EsiPdo>& pdos,
+                                                       bool rx) -> std::string {
         const auto expected_sm_type = rx ? SyncManagerType::Outputs : SyncManagerType::Inputs;
         std::size_t max_sm_cap_bits = 0U;
         for (const auto& sm : device.sync_managers) {
@@ -598,8 +1273,17 @@ std::string phase1_device_error(const EsiDevice& device) {
         }
         bool has_nonempty = false;
         bool has_assigned = false;
-        std::vector<std::size_t> assigned_bits_per_sm(device.sync_managers.size(), 0U);
         for (const auto& pdo : pdos) {
+            const bool index_in_range =
+                rx ? (pdo.index >= 0x1600U && pdo.index <= 0x17FFU)
+                   : (pdo.index >= 0x1A00U && pdo.index <= 0x1BFFU);
+            if (!index_in_range) {
+                return std::string(rx ? "RxPDO" : "TxPDO") +
+                       " index is outside its standard PDO mapping range";
+            }
+            if (!pdo_indices.insert(pdo.index).second) {
+                return "duplicate PDO index " + std::to_string(pdo.index);
+            }
             if (pdo.entries.size() > 255U) return "PDO has more than 255 entries";
             std::size_t total_bits = 0;
             for (const auto& entry : pdo.entries) {
@@ -628,10 +1312,12 @@ std::string phase1_device_error(const EsiDevice& device) {
                        " refers to a SyncManager with incompatible direction";
             }
             has_assigned = true;
-            assigned_bits_per_sm[sm_idx] += total_bits;
+            // Alternative PDOs may all reference the same SM; they are
+            // alternatives, not a simultaneously active union. Validate each
+            // candidate against the SM capacity individually.
             const std::size_t capacity_bits =
                 static_cast<std::size_t>(sm.default_size > 0U ? sm.default_size : sm.max_size) * 8U;
-            if (total_bits > capacity_bits || assigned_bits_per_sm[sm_idx] > capacity_bits) {
+            if (total_bits > capacity_bits) {
                 return std::string(rx ? "RxPDO" : "TxPDO") +
                        " mapping exceeds its SyncManager capacity";
             }
@@ -679,9 +1365,12 @@ EsiParseResult parse_esi_string(std::string_view xml) {
         const auto* devs = desc->child("Devices");
         if (!devs) fail("Missing <Descriptions><Devices>");
         std::size_t expanded_subitems = 0U;
+        std::uint64_t expanded_default_bytes = 0U;
+        std::uint64_t expanded_string_bytes = 0U;
         for (const auto* d : devs->children_named("Device")) {
             res.file.devices.push_back(
-                parse_device_node(*d, res.file.vendor, expanded_subitems));
+                parse_device_node(*d, res.file.vendor, expanded_subitems,
+                                  expanded_default_bytes, expanded_string_bytes));
         }
         if (res.file.devices.empty()) fail("No <Device> definitions found");
     } catch (const std::exception& ex) {

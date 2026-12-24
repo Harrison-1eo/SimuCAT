@@ -26,10 +26,31 @@ inline constexpr uint8_t kSdoInfoGetEntDescReq   = 0x05U;
 inline constexpr uint8_t kSdoInfoGetEntDescResp  = 0x06U;
 inline constexpr uint8_t kSdoInfoErrorResp       = 0x07U;
 
-bool is_pdo_assign_or_map(uint16_t index) noexcept {
-    return index == 0x1C12U || index == 0x1C13U ||
-           (index >= 0x1600U && index <= 0x17FFU) ||
+bool is_pdo_mapping(uint16_t index) noexcept {
+    return (index >= 0x1600U && index <= 0x17FFU) ||
            (index >= 0x1A00U && index <= 0x1BFFU);
+}
+
+bool is_pdo_assign_or_map(uint16_t index) noexcept {
+    return index == 0x1C12U || index == 0x1C13U || is_pdo_mapping(index);
+}
+
+// Complete Access is only byte-exact for dense, byte-sized records in this
+// model.  A VAR carries its value in subindex 0 without the 16-bit alignment
+// pad and is handled separately by read/write_od_value().  Sparse ETG.1020
+// records (1C32h/1C33h) and 2013h have holes and bit-packed fields (sub19 is
+// one bit) whose wire layout we do not synthesize; they must fail explicitly
+// instead of returning a plausible but wrong-length blob.
+bool complete_access_layout_supported(const OdObject& obj) noexcept {
+    if (obj.object_code == 7U) return true;
+    uint16_t expected = 1U;
+    for (const auto& [sub, ent] : obj.subs) {
+        if (sub == 0U) continue;
+        if (sub != expected) return false;
+        if ((ent.bit_length % 8U) != 0U) return false;
+        ++expected;
+    }
+    return true;
 }
 
 void write_coe_header(std::vector<uint8_t>& buf, uint8_t service) {
@@ -150,6 +171,13 @@ void CoeObjectDict::load_esi_device(const esi::EsiDevice& device) {
 OdObject& CoeObjectDict::ensure_object(uint16_t index, std::string name, uint8_t obj_code, uint16_t data_type) {
     auto it = objects_.find(index);
     if (it != objects_.end()) {
+        // The ESI loader creates a generic record for structured types before
+        // the device model adds concrete entries.  Metadata such as 6091h
+        // (ARRAY/UINT32) or 607Dh (RECORD/INT32) must still be corrected, so
+        // ensure_object is authoritative for an existing object as well.
+        it->second.name = std::move(name);
+        it->second.object_code = obj_code;
+        it->second.data_type = data_type;
         return it->second;
     }
     OdObject obj;
@@ -170,7 +198,19 @@ OdSubEntry& CoeObjectDict::add_entry(uint16_t index,
                                      std::span<const uint8_t> initial_value,
                                      bool rx_mappable,
                                      bool tx_mappable) {
-    auto& obj = ensure_object(index, name, (sub_index == 0) ? 7U : 9U, data_type);
+    // add_entry must not rewrite object-level metadata (the subentry data
+    // type is not the record data type).  It only creates a missing object or
+    // upgrades a plain VAR to a RECORD when a subindex is added.
+    auto it = objects_.find(index);
+    if (it == objects_.end()) {
+        OdObject obj;
+        obj.index = index;
+        obj.name = name;
+        obj.object_code = (sub_index == 0U) ? 7U : 9U;
+        obj.data_type = (sub_index == 0U) ? data_type : coe_type::kUint32;
+        it = objects_.emplace(index, std::move(obj)).first;
+    }
+    auto& obj = it->second;
     if (sub_index > 0 && obj.object_code == 7U) {
         obj.object_code = 9U;  // RECORD/ARRAY
     }
@@ -183,8 +223,9 @@ OdSubEntry& CoeObjectDict::add_entry(uint16_t index,
     ent.rx_pdo_mappable = rx_mappable;
     ent.tx_pdo_mappable = tx_mappable;
     ent.data.assign(initial_value.begin(), initial_value.end());
-    auto [it, inserted] = obj.subs.insert_or_assign(sub_index, std::move(ent));
-    return it->second;
+    auto [sub_it, inserted] = obj.subs.insert_or_assign(sub_index, std::move(ent));
+    (void)inserted;
+    return sub_it->second;
 }
 
 OdSubEntry& CoeObjectDict::add_u8(uint16_t idx, uint8_t sub, std::string name, uint8_t val, OdAccess acc, bool rx, bool tx) {
@@ -280,7 +321,10 @@ int32_t CoeObjectDict::get_i32(uint16_t idx, uint8_t sub) const noexcept {
 }
 
 void CoeObjectDict::set_u8(uint16_t idx, uint8_t sub, uint8_t val) {
-    if (auto* e = find_entry(idx, sub); e && !e->data.empty()) e->data[0] = val;
+    if (auto* e = find_entry(idx, sub); e && !e->data.empty()) {
+        e->data[0] = val;
+        if (e->on_direct_write) e->on_direct_write(e->data);
+    }
 }
 
 void CoeObjectDict::set_i8(uint16_t idx, uint8_t sub, int8_t val) {
@@ -288,7 +332,10 @@ void CoeObjectDict::set_i8(uint16_t idx, uint8_t sub, int8_t val) {
 }
 
 void CoeObjectDict::set_u16(uint16_t idx, uint8_t sub, uint16_t val) {
-    if (auto* e = find_entry(idx, sub); e && e->data.size() >= 2U) proto::write_u16_le(e->data.data(), val);
+    if (auto* e = find_entry(idx, sub); e && e->data.size() >= 2U) {
+        proto::write_u16_le(e->data.data(), val);
+        if (e->on_direct_write) e->on_direct_write(e->data);
+    }
 }
 
 void CoeObjectDict::set_i16(uint16_t idx, uint8_t sub, int16_t val) {
@@ -296,7 +343,10 @@ void CoeObjectDict::set_i16(uint16_t idx, uint8_t sub, int16_t val) {
 }
 
 void CoeObjectDict::set_u32(uint16_t idx, uint8_t sub, uint32_t val) {
-    if (auto* e = find_entry(idx, sub); e && e->data.size() >= 4U) proto::write_u32_le(e->data.data(), val);
+    if (auto* e = find_entry(idx, sub); e && e->data.size() >= 4U) {
+        proto::write_u32_le(e->data.data(), val);
+        if (e->on_direct_write) e->on_direct_write(e->data);
+    }
 }
 
 void CoeObjectDict::set_i32(uint16_t idx, uint8_t sub, int32_t val) {
@@ -401,7 +451,58 @@ uint32_t CoeObjectDict::validate_pdo_configuration(bool check_sm_limits) const {
     return validate(tx_pdo_map_, tx_pdo_bytes_, tx_pdo_limit_bytes_, false);
 }
 
+uint32_t CoeObjectDict::validate_pdo_mapping_object(uint16_t pdo_index) const {
+    const bool rx = pdo_index >= 0x1600U && pdo_index <= 0x17FFU;
+    const bool tx = pdo_index >= 0x1A00U && pdo_index <= 0x1BFFU;
+    if (!rx && !tx) return sdo_abort::kGeneralParamIncompat;
+    const auto* pdo = find_object(pdo_index);
+    if (pdo == nullptr) return sdo_abort::kObjectNotExist;
+    const auto* count = find_entry(pdo_index, 0U);
+    if (count == nullptr || count->data.empty()) return sdo_abort::kGeneralParamIncompat;
+    const uint8_t entries = count->data[0];
+    std::set<std::pair<uint16_t, uint8_t>> seen;
+    for (uint16_t e = 1U; e <= entries; ++e) {
+        const auto* entry = find_entry(pdo_index, static_cast<uint8_t>(e));
+        if (entry == nullptr || entry->data.size() < 4U) return sdo_abort::kValueRangeExceeded;
+        const uint32_t mapping = proto::read_u32_le(entry->data.data());
+        const uint16_t index = static_cast<uint16_t>((mapping >> 16U) & 0xFFFFU);
+        const uint8_t sub = static_cast<uint8_t>((mapping >> 8U) & 0xFFU);
+        const uint8_t bits = static_cast<uint8_t>(mapping & 0xFFU);
+        if (index == 0U) continue;  // padding mapping
+        if (bits == 0U) return sdo_abort::kCannotMapToPdo;
+        const auto* se = find_entry(index, sub);
+        if (se == nullptr) return sdo_abort::kObjectNotExist;
+        if (rx ? !se->rx_pdo_mappable : !se->tx_pdo_mappable) {
+            return sdo_abort::kCannotMapToPdo;
+        }
+        if (se->bit_length != bits) return sdo_abort::kGeneralParamIncompat;
+        if (rx && (se->access == OdAccess::RO || se->access == OdAccess::RW_PreOp)) {
+            return sdo_abort::kReadOnlyObject;
+        }
+        if (!rx && se->access == OdAccess::WO) return sdo_abort::kCannotMapToPdo;
+        if (!seen.insert({index, sub}).second) return sdo_abort::kGeneralParamIncompat;
+    }
+    return 0U;
+}
+
 void CoeObjectDict::unpack_rx_pdo(std::span<const uint8_t> sm2_buf) {
+    // Objects with an object-level validation hook (e.g. 607Dh min/max) are
+    // staged and validated as a whole before any of their mapped subindices
+    // are committed.  In particular a cyclic PDO write of 607D:1/2 must use
+    // the same 06090030 semantics as SDO and roll back atomically.
+    std::map<uint16_t, OdObject> pending_validated;
+    std::map<uint16_t, uint8_t> pending_touched_sub;
+    std::set<uint16_t> pending_invalid;
+
+    auto latch_failure = [this](uint16_t index, uint8_t sub, uint32_t error) {
+        PdoWriteFailure failure;
+        failure.index = index;
+        failure.sub_index = sub;
+        failure.abort_code = error;
+        pdo_write_failure_ = failure;
+        ++pdo_write_failure_count_;
+    };
+
     std::size_t bit_off = 0;
     for (const auto& m : rx_pdo_map_) {
         if (m.index != 0U && m.bit_len > 0U) {
@@ -429,22 +530,116 @@ void CoeObjectDict::unpack_rx_pdo(std::span<const uint8_t> sm2_buf) {
                             }
                         }
                     }
-                    // 6060h is intentionally allowed to reach the device cycle
-                    // so an unsupported PDO mode request can produce a visible
-                    // fault (the manual says PDO mode changes may be ignored;
-                    // our fail-closed policy is stronger).  All other write
-                    // validators run for byte- and bit-level mappings alike.
-                    const bool accepted = (m.index == 0x6060U) || !ent->on_write ||
-                                          ent->on_write(candidate) == 0U;
-                    if (accepted) ent->data = std::move(candidate);
+
+                    OdObject* obj = find_object(m.index);
+                    if (obj != nullptr && static_cast<bool>(obj->validate)) {
+                        auto [it, inserted] = pending_validated.try_emplace(m.index, *obj);
+                        (void)inserted;
+                        auto sub_it = it->second.subs.find(m.sub_index);
+                        if (sub_it == it->second.subs.end()) {
+                            bit_off += m.bit_len;
+                            continue;
+                        }
+                        uint32_t error = 0U;
+                        if (sub_it->second.on_write) error = sub_it->second.on_write(candidate);
+                        if (error != 0U) {
+                            pending_invalid.insert(m.index);
+                            latch_failure(m.index, m.sub_index, error);
+                        } else {
+                            sub_it->second.data = std::move(candidate);
+                        }
+                        pending_touched_sub[m.index] = m.sub_index;
+                    } else {
+                        // The manual specifies that an unsupported mode written
+                        // to 6060h via PDO is ignored ("change invalid"), not a
+                        // fault.  SDO writes still abort; a direct OD mutation
+                        // remains fail-closed in on_cycle_step().
+                        if (m.index == 0x6060U) {
+                            uint32_t error = 0U;
+                            if (ent->on_write) error = ent->on_write(candidate);
+                            if (error == 0U) {
+                                ent->data = std::move(candidate);
+                                queue_commit_action(m.index, m.sub_index, ent->data);
+                            }
+                        } else {
+                            // Cyclic writes have no SDO abort channel.  Validate
+                            // the candidate exactly like SDO writes; a rejected
+                            // value is NOT applied and the failure is latched
+                            // for the device to turn into a visible fault.
+                            uint32_t error = 0U;
+                            if (ent->on_write) error = ent->on_write(candidate);
+                            if (error == 0U) {
+                                ent->data = std::move(candidate);
+                                queue_commit_action(m.index, m.sub_index, ent->data);
+                            } else {
+                                latch_failure(m.index, m.sub_index, error);
+                            }
+                        }
+                    }
                 }
             }
         }
         bit_off += m.bit_len;
     }
+
+    for (auto& [index, candidate_obj] : pending_validated) {
+        if (pending_invalid.count(index) != 0U) continue;  // keep original object
+        auto* current = find_object(index);
+        if (current == nullptr) continue;
+        uint32_t error = current->validate ? current->validate(candidate_obj) : 0U;
+        if (error != 0U) {
+            const auto hint = pending_touched_sub.find(index);
+            const uint8_t sub = hint != pending_touched_sub.end() ? hint->second : 0U;
+            latch_failure(index, sub, error);
+        } else {
+            *current = std::move(candidate_obj);
+            for (const auto& m : rx_pdo_map_) {
+                if (m.index != index) continue;
+                if (const auto* committed = find_entry(m.index, m.sub_index)) {
+                    queue_commit_action(m.index, m.sub_index, committed->data);
+                }
+            }
+        }
+    }
+    // Cyclic PDO has no later ACK step; flush side effects only after every
+    // candidate/whole-object validation succeeded and data was committed.
+    flush_commit_actions();
+}
+
+std::optional<CoeObjectDict::PdoWriteFailure> CoeObjectDict::take_pdo_write_failure() noexcept {
+    auto out = pdo_write_failure_;
+    pdo_write_failure_.reset();
+    return out;
+}
+
+void CoeObjectDict::clear_pdo_write_failure() noexcept {
+    pdo_write_failure_.reset();
+    pdo_write_failure_count_ = 0;
+}
+
+void CoeObjectDict::queue_commit_action(uint16_t index, uint8_t sub_index,
+                                        std::span<const uint8_t> data) {
+    auto* ent = find_entry(index, sub_index);
+    if (ent == nullptr || !ent->on_commit) return;
+    std::vector<uint8_t> copy(data.begin(), data.end());
+    pending_commit_actions_.push_back(
+        [this, index, sub_index, copy = std::move(copy)]() mutable {
+            auto* current = find_entry(index, sub_index);
+            if (current != nullptr && current->on_commit) current->on_commit(copy);
+        });
+}
+
+void CoeObjectDict::flush_commit_actions() {
+    auto actions = std::move(pending_commit_actions_);
+    pending_commit_actions_.clear();
+    for (auto& action : actions) action();
 }
 
 void CoeObjectDict::pack_tx_pdo(std::span<uint8_t> sm3_buf) const {
+    // Padding and unmapped process-data bits must be deterministic.  A TxPDO
+    // buffer is reused every cycle; leaving old bytes in gaps would make an
+    // unmapped bit look like live data.
+    std::fill(sm3_buf.begin(), sm3_buf.end(), 0U);
     std::size_t bit_off = 0;
     for (const auto& m : tx_pdo_map_) {
         if (m.index != 0U && m.bit_len > 0U) {
@@ -493,6 +688,9 @@ void CoeEngine::on_mailbox_message(const MailboxHeader& /*hdr*/,
                                    std::span<const uint8_t> payload,
                                    const SendReplyFn& send_reply) {
     if (payload.size() < 2U) {
+        // Malformed new mailbox payload: do not leave an old segmented SDO
+        // session alive behind the abort.
+        seg_ = SegmentedState{};
         send_sdo_abort(0U, 0U, sdo_abort::kDataTypeTooLow, send_reply);
         return;
     }
@@ -503,10 +701,13 @@ void CoeEngine::on_mailbox_message(const MailboxHeader& /*hdr*/,
     if (service == kCoeServiceSdoReq) {
         handle_sdo_request(body, send_reply);
     } else if (service == kCoeServiceSdoInfo) {
+        seg_ = SegmentedState{};  // a new Info service interrupts any old SDO segment
         handle_sdo_info(body, send_reply);
     } else {
         // Do not leave an unknown CoE service silent; the master would only
-        // time out.  Return a standard SDO Abort command-specifier error.
+        // time out.  Return a standard SDO Abort command-specifier error and
+        // discard any interrupted segmented SDO.
+        seg_ = SegmentedState{};
         send_sdo_abort(0U, 0U, sdo_abort::kCommandSpecifierInvalid, send_reply);
     }
 }
@@ -515,7 +716,13 @@ void CoeEngine::reset_sdo_session() noexcept {
     seg_ = SegmentedState{};
 }
 
-void CoeEngine::send_sdo_abort(uint16_t index, uint8_t sub_index, uint32_t abort_code, const SendReplyFn& send_reply) {
+bool CoeEngine::in_preop() const noexcept {
+    // An unset provider cannot prove that writing PreOP-only configuration is
+    // safe, so fail closed instead of silently allowing it in OPERATIONAL.
+    return is_preop_ && is_preop_();
+}
+
+bool CoeEngine::send_sdo_abort(uint16_t index, uint8_t sub_index, uint32_t abort_code, const SendReplyFn& send_reply) {
     std::vector<uint8_t> resp;
     resp.reserve(10);
     write_coe_header(resp, kCoeServiceSdoResp);
@@ -526,7 +733,7 @@ void CoeEngine::send_sdo_abort(uint16_t index, uint8_t sub_index, uint32_t abort
     const std::size_t off = resp.size();
     resp.resize(off + 4U);
     proto::write_u32_le(resp.data() + off, abort_code);
-    send_reply(MailboxType::CoE, resp);
+    return send_reply(MailboxType::CoE, resp);
 }
 
 uint32_t CoeEngine::read_od_value(uint16_t index, uint8_t sub_index, bool complete_access, std::vector<uint8_t>& out) {
@@ -547,6 +754,19 @@ uint32_t CoeEngine::read_od_value(uint16_t index, uint8_t sub_index, bool comple
     // sub_index == 1: subindices 1..N directly
     if (sub_index > 1U) {
         return sdo_abort::kSubIndexNotExist;
+    }
+
+    // A VAR has its single value in subindex 0 (there is no 16-bit record
+    // alignment pad).  CA upload on a VAR is exactly a normal sub0 upload.
+    if (obj->object_code == 7U) {
+        const auto* ent = od_.find_entry(index, 0U);
+        if (ent == nullptr) return sdo_abort::kSubIndexNotExist;
+        if (ent->access == OdAccess::WO) return sdo_abort::kWriteOnlyObject;
+        out = ent->data;
+        return 0U;
+    }
+    if (!complete_access_layout_supported(*obj)) {
+        return sdo_abort::kGeneralParamIncompat;
     }
 
     if (sub_index == 0U) {
@@ -588,7 +808,10 @@ uint32_t CoeEngine::write_od_value(uint16_t index, uint8_t sub_index, bool compl
     auto finalize = [&]() -> uint32_t {
         od_.rebuild_pdo_maps();
         if (!pdo_write) return 0U;
-        const uint32_t error = od_.validate_pdo_configuration(false);
+        uint32_t error = od_.validate_pdo_configuration(false);
+        if (error == 0U && is_pdo_mapping(index)) {
+            error = od_.validate_pdo_mapping_object(index);
+        }
         if (error != 0U) {
             od_ = *pdo_snapshot;
             od_.rebuild_pdo_maps();
@@ -600,10 +823,17 @@ uint32_t CoeEngine::write_od_value(uint16_t index, uint8_t sub_index, bool compl
     if (!complete_access) {
         auto* ent = od_.find_entry(index, sub_index);
         if (!ent) {
-            // Allow creating dynamic PDO Assign / PDO Map subindices ONLY in PreOp
+            // Allow creating dynamic PDO Assign / PDO Map subindices ONLY in
+            // PreOp, and never in an object whose existing entries are fixed
+            // read-only mappings (1701h..1705h / 1B01h..1B04h).
             if (is_pdo_assign_or_map(index) && sub_index > 0U && sub_index <= kMaxPdoEntries) {
-                if (is_preop_ && !is_preop_()) {
+                if (!in_preop()) {
                     return sdo_abort::kInvalidStateForAccess;
+                }
+                for (const auto& [sub, existing] : obj->subs) {
+                    (void)sub;
+                    if (existing.access == OdAccess::RO) return sdo_abort::kReadOnlyObject;
+                    if (existing.access == OdAccess::WO) return sdo_abort::kUnsupportedAccess;
                 }
                 if (index == 0x1C12U || index == 0x1C13U) {
                     if (data.size() != 2U) return sdo_abort::kDataTypeLengthMismatch;
@@ -617,7 +847,7 @@ uint32_t CoeEngine::write_od_value(uint16_t index, uint8_t sub_index, bool compl
             return sdo_abort::kSubIndexNotExist;
         }
         if (ent->access == OdAccess::RO) return sdo_abort::kReadOnlyObject;
-        if (ent->access == OdAccess::RW_PreOp && is_preop_ && !is_preop_()) {
+        if (ent->access == OdAccess::RW_PreOp && !in_preop()) {
             return sdo_abort::kInvalidStateForAccess;
         }
         if (data.size() != ent->data.size()) {
@@ -630,19 +860,55 @@ uint32_t CoeEngine::write_od_value(uint16_t index, uint8_t sub_index, bool compl
             const uint32_t err = ent->on_write(data);
             if (err != 0U) return err;
         }
-        std::memcpy(ent->data.data(), data.data(), data.size());
-        if (pdo_write) {
-            return finalize();
+        const std::vector<uint8_t> previous = ent->data;
+        if (!data.empty()) {
+            std::memcpy(ent->data.data(), data.data(), data.size());
         }
+        if (!pdo_write && obj->validate) {
+            const uint32_t err = obj->validate(*obj);
+            if (err != 0U) {
+                ent->data = previous;
+                return err;
+            }
+        }
+        if (pdo_write) {
+            const uint32_t err = finalize();
+            if (err != 0U) return err;
+        }
+        // Deferred side effect: only a caller that receives a successful ACK
+        // (or a completed cyclic PDO commit) flushes this queue.
+        od_.queue_commit_action(index, sub_index, ent->data);
         return 0U;
     }
 
     // Complete Access Download (e.g. SOEM writing 0x1C12 / 0x1C13 / 0x1600 / 0x1A00)
     if (sub_index > 1U) return sdo_abort::kSubIndexNotExist;
 
+    // CA on a VAR is a single-subindex access to sub0 (no record pad).  It
+    // must pass the same RO/WO/state checks as a normal download.
+    if (obj->object_code == 7U) {
+        return write_od_value(index, 0U, false, data);
+    }
+    if (!complete_access_layout_supported(*obj)) {
+        return sdo_abort::kGeneralParamIncompat;
+    }
+
     if (is_pdo_assign_or_map(index)) {
-        if (is_preop_ && !is_preop_()) {
+        if (!in_preop()) {
             return sdo_abort::kInvalidStateForAccess;
+        }
+        // Complete Access must not turn a fixed read-only PDO assignment or
+        // mapping into a writable one.  Check every existing subindex before
+        // any mutation; pdo_snapshot additionally makes validation atomic.
+        for (const auto& [sub, existing] : obj->subs) {
+            (void)sub;
+            if (existing.access == OdAccess::RO) return sdo_abort::kReadOnlyObject;
+            if (existing.access != OdAccess::RW_PreOp && existing.access != OdAccess::RW) {
+                return sdo_abort::kUnsupportedAccess;
+            }
+        }
+        if (obj->object_code != 8U && obj->object_code != 9U) {
+            return sdo_abort::kGeneralParamIncompat;
         }
         const bool is_assign = (index == 0x1C12U || index == 0x1C13U);
         const std::size_t elem_sz = is_assign ? 2U : 4U;
@@ -666,6 +932,11 @@ uint32_t CoeEngine::write_od_value(uint16_t index, uint8_t sub_index, bool compl
             return sdo_abort::kDataTypeLengthMismatch;
         }
 
+        // Preserve the dynamic object's established access (never promote a
+        // fixed RO mapping; those were rejected above).
+        std::map<uint8_t, OdAccess> old_access;
+        for (const auto& [sub, existing] : obj->subs) old_access[sub] = existing.access;
+
         // Remove old subindices > 0 and write new ones (uint16_t loop prevents uint8_t wraparound!)
         for (auto it = obj->subs.begin(); it != obj->subs.end();) {
             if (it->first > 0U) it = obj->subs.erase(it);
@@ -674,15 +945,18 @@ uint32_t CoeEngine::write_od_value(uint16_t index, uint8_t sub_index, bool compl
         if (auto* sub0 = od_.find_entry(index, 0U)) {
             sub0->data.assign(1U, static_cast<uint8_t>(count));
         } else {
-            od_.add_u8(index, 0U, "Number of Entries", static_cast<uint8_t>(count), OdAccess::RW_PreOp);
+            const OdAccess acc = old_access.count(0U) ? old_access[0] : OdAccess::RW_PreOp;
+            od_.add_u8(index, 0U, "Number of Entries", static_cast<uint8_t>(count), acc);
         }
         for (uint16_t i = 1; i <= count; ++i) {
+            const auto it_acc = old_access.find(static_cast<uint8_t>(i));
+            const OdAccess acc = (it_acc != old_access.end()) ? it_acc->second : OdAccess::RW_PreOp;
             if (is_assign) {
                 const uint16_t v = proto::read_u16_le(data.data() + pos);
-                od_.add_u16(index, static_cast<uint8_t>(i), "PDO Assign", v, OdAccess::RW_PreOp);
+                od_.add_u16(index, static_cast<uint8_t>(i), "PDO Assign", v, acc);
             } else {
                 const uint32_t v = proto::read_u32_le(data.data() + pos);
-                od_.add_u32(index, static_cast<uint8_t>(i), "PDO Entry", v, OdAccess::RW_PreOp);
+                od_.add_u32(index, static_cast<uint8_t>(i), "PDO Entry", v, acc);
             }
             pos += elem_sz;
         }
@@ -696,8 +970,15 @@ uint32_t CoeEngine::write_od_value(uint16_t index, uint8_t sub_index, bool compl
         if (it0 != obj->subs.end()) {
             const std::size_t wire_sz = (it0->second.data.size() == 1U) ? 2U : it0->second.data.size();
             if (pos + wire_sz > data.size()) return sdo_abort::kDataTypeTooLow;
-            if (it0->second.access == OdAccess::RW_PreOp && is_preop_ && !is_preop_()) {
+            if (it0->second.access == OdAccess::RW_PreOp && !in_preop()) {
                 return sdo_abort::kInvalidStateForAccess;
+            }
+            // A writable sub0 (e.g. a generic record's counter/control
+            // subindex) must use the same validator as a single write.
+            if (it0->second.access != OdAccess::RO && it0->second.on_write) {
+                const uint32_t err =
+                    it0->second.on_write(data.subspan(pos, it0->second.data.size()));
+                if (err != 0U) return err;
             }
             pos += wire_sz;
         }
@@ -706,7 +987,7 @@ uint32_t CoeEngine::write_od_value(uint16_t index, uint8_t sub_index, bool compl
         if (sub == 0U) continue;
         if (pos + ent.data.size() > data.size()) return sdo_abort::kDataTypeTooLow;
         if (ent.access == OdAccess::RO) return sdo_abort::kReadOnlyObject;
-        if (ent.access == OdAccess::RW_PreOp && is_preop_ && !is_preop_()) {
+        if (ent.access == OdAccess::RW_PreOp && !in_preop()) {
             return sdo_abort::kInvalidStateForAccess;
         }
         if (ent.on_write) {
@@ -716,6 +997,9 @@ uint32_t CoeEngine::write_od_value(uint16_t index, uint8_t sub_index, bool compl
         pos += ent.data.size();
     }
     if (pos != data.size()) return sdo_abort::kDataTypeLengthMismatch;
+
+    std::optional<OdObject> object_backup;
+    if (obj->validate) object_backup = *obj;
 
     // Commit validated values
     pos = 0;
@@ -734,16 +1018,42 @@ uint32_t CoeEngine::write_od_value(uint16_t index, uint8_t sub_index, bool compl
         std::memcpy(ent.data.data(), data.data() + pos, ent.data.size());
         pos += ent.data.size();
     }
+    if (obj->validate) {
+        const uint32_t err = obj->validate(*obj);
+        if (err != 0U) {
+            *obj = std::move(*object_backup);
+            return err;
+        }
+    }
+    if (sub_index == 0U) {
+        auto it0 = obj->subs.find(0U);
+        if (it0 != obj->subs.end() && it0->second.access != OdAccess::RO) {
+            od_.queue_commit_action(index, 0U, it0->second.data);
+        }
+    }
+    for (auto& [sub, ent] : obj->subs) {
+        if (sub == 0U) continue;
+        od_.queue_commit_action(index, sub, ent.data);
+    }
     return 0U;
 }
 
 void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReplyFn& send_reply) {
     if (sdo.empty()) {
+        seg_ = SegmentedState{};
         send_sdo_abort(0U, 0U, sdo_abort::kCommandSpecifierInvalid, send_reply);
         return;
     }
     const uint8_t cmd_byte = sdo[0];
     const uint8_t ccs = static_cast<uint8_t>((cmd_byte >> 5U) & 0x07U);
+
+    // A new initiate/abort/unknown request starts a new transaction.  Discard
+    // any old segmented session even when this new request turns out to be
+    // malformed (too short, bad index...), otherwise a later stray segment
+    // could commit a previously abandoned transfer.
+    if (ccs != 0U && ccs != 3U) {
+        seg_ = SegmentedState{};
+    }
 
     // 1. Download Initiate Request (CCS = 1)
     if (ccs == 1U) {
@@ -773,6 +1083,7 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
                     payload_len = ent->data.size();
                 }
             }
+            std::optional<CoeObjectDict> ack_snapshot = od_;
             const uint32_t err = write_od_value(index, sub, complete_access, sdo.subspan(4U, payload_len));
             if (err != 0U) {
                 send_sdo_abort(index, sub, err, send_reply);
@@ -786,7 +1097,11 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
             resp.push_back(static_cast<uint8_t>((index >> 8U) & 0xFFU));
             resp.push_back(sub);
             resp.insert(resp.end(), 4U, 0U);
-            send_reply(MailboxType::CoE, resp);
+            if (!send_reply(MailboxType::CoE, resp)) {
+                od_ = std::move(*ack_snapshot);  // roll back data + deferred side effects
+                return;
+            }
+            od_.flush_commit_actions();
             return;
         }
 
@@ -810,25 +1125,31 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
             return;
         }
 
+        std::optional<SegmentedState> pending_seg;
+        std::optional<CoeObjectDict> ack_snapshot;
         if (size_ind && inline_data.size() == total_size) {
             // Complete in initiate frame (ETG.1000.6 Normal Transfer when mailbox is large enough!)
+            ack_snapshot = od_;
             const uint32_t err = write_od_value(index, sub, complete_access, inline_data);
             if (err != 0U) {
                 send_sdo_abort(index, sub, err, send_reply);
                 return;
             }
         } else {
-            // Start Segmented Download
-            seg_.active = true;
-            seg_.is_upload = false;
-            seg_.complete_access = complete_access;
-            seg_.has_size = size_ind;
-            seg_.index = index;
-            seg_.sub_index = sub;
-            seg_.expected_toggle = 0U;
-            seg_.total_size = total_size;
-            seg_.buffer.assign(inline_data.begin(), inline_data.end());
-            seg_.offset = seg_.buffer.size();
+            // Start Segmented Download.  Only install the session after the
+            // initiate acknowledgement was actually queued.
+            SegmentedState next;
+            next.active = true;
+            next.is_upload = false;
+            next.complete_access = complete_access;
+            next.has_size = size_ind;
+            next.index = index;
+            next.sub_index = sub;
+            next.expected_toggle = 0U;
+            next.total_size = total_size;
+            next.buffer.assign(inline_data.begin(), inline_data.end());
+            next.offset = next.buffer.size();
+            pending_seg = std::move(next);
         }
 
         std::vector<uint8_t> resp;
@@ -839,14 +1160,22 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
         resp.push_back(static_cast<uint8_t>((index >> 8U) & 0xFFU));
         resp.push_back(sub);
         resp.insert(resp.end(), 4U, 0U);
-        send_reply(MailboxType::CoE, resp);
+        if (!send_reply(MailboxType::CoE, resp)) {
+            if (ack_snapshot) od_ = std::move(*ack_snapshot);
+            return;
+        }
+        if (pending_seg) seg_ = std::move(*pending_seg);
+        if (ack_snapshot) od_.flush_commit_actions();
         return;
     }
 
     // 2. Download Segment Request (CCS = 0)
     if (ccs == 0U) {
         if (!seg_.active || seg_.is_upload) {
-            send_sdo_abort(seg_.index, seg_.sub_index, sdo_abort::kCommandSpecifierInvalid, send_reply);
+            const uint16_t old_index = seg_.index;
+            const uint8_t old_sub = seg_.sub_index;
+            seg_ = SegmentedState{};  // wrong-direction/malformed segment kills the session
+            send_sdo_abort(old_index, old_sub, sdo_abort::kCommandSpecifierInvalid, send_reply);
             return;
         }
         const uint8_t toggle = static_cast<uint8_t>((cmd_byte >> 4U) & 0x01U);
@@ -883,17 +1212,25 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
             send_sdo_abort(seg_.index, seg_.sub_index, sdo_abort::kDataTypeLengthMismatch, send_reply);
             return;
         }
-        seg_.buffer.insert(seg_.buffer.end(), sdo.begin() + 1, sdo.begin() + 1 + static_cast<std::ptrdiff_t>(valid_bytes));
-        seg_.expected_toggle ^= 1U;
+        std::vector<uint8_t> candidate = seg_.buffer;
+        candidate.insert(candidate.end(), sdo.begin() + 1,
+                         sdo.begin() + 1 + static_cast<std::ptrdiff_t>(valid_bytes));
 
+        std::optional<CoeObjectDict> od_snapshot;
         if (is_last) {
-            seg_.active = false;
-            if (seg_.has_size && seg_.buffer.size() != seg_.total_size) {
+            if (seg_.has_size && candidate.size() != seg_.total_size) {
+                seg_.active = false;
                 send_sdo_abort(seg_.index, seg_.sub_index, sdo_abort::kDataTypeLengthMismatch, send_reply);
                 return;
             }
-            const uint32_t err = write_od_value(seg_.index, seg_.sub_index, seg_.complete_access, seg_.buffer);
+            // The last segment commits the value before the acknowledgement
+            // is queued (so a validation failure can still return an abort).
+            // Snapshot the OD so a failed reply rolls back that commit and the
+            // retried segment has no duplicate side effects.
+            od_snapshot = od_;
+            const uint32_t err = write_od_value(seg_.index, seg_.sub_index, seg_.complete_access, candidate);
             if (err != 0U) {
+                seg_.active = false;
                 send_sdo_abort(seg_.index, seg_.sub_index, err, send_reply);
                 return;
             }
@@ -904,7 +1241,16 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
         write_coe_header(resp, kCoeServiceSdoResp);
         resp.push_back(static_cast<uint8_t>(0x20U | (static_cast<unsigned>(toggle) << 4U)));  // SCS=1, echo toggle
         resp.insert(resp.end(), 7U, 0U);
-        send_reply(MailboxType::CoE, resp);
+        // If the reply could not be queued, leave the session (and its toggle
+        // expectation) untouched so the master can retry the same segment.
+        if (!send_reply(MailboxType::CoE, resp)) {
+            if (od_snapshot) od_ = std::move(*od_snapshot);
+            return;
+        }
+        seg_.buffer = std::move(candidate);
+        seg_.expected_toggle ^= 1U;
+        if (is_last) seg_.active = false;
+        if (od_snapshot) od_.flush_commit_actions();
         return;
     }
 
@@ -926,8 +1272,10 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
             return;
         }
 
-        // Expedited upload for <= 4 bytes (unless Complete Access forces normal when > 4)
-        if (val.size() <= 4U && !complete_access) {
+        // Expedited upload for 1..4 bytes.  A zero-length value cannot be
+        // encoded with the 2-bit n field (n=4 would spill into the complete
+        // access bit); it must use a normal upload with total size 0.
+        if (val.size() >= 1U && val.size() <= 4U && !complete_access) {
             const uint8_t n = static_cast<uint8_t>(4U - val.size());
             std::vector<uint8_t> resp;
             resp.reserve(10);
@@ -964,7 +1312,11 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
         proto::write_u32_le(resp.data() + sz_off, static_cast<uint32_t>(val.size()));
         resp.insert(resp.end(), val.begin(), val.begin() + static_cast<std::ptrdiff_t>(first_chunk));
 
+        if (!send_reply(MailboxType::CoE, resp)) return;
         if (first_chunk < val.size()) {
+            // Install the upload session only after the normal response with
+            // its first chunk was queued; a failed reply must not consume the
+            // data before the master has seen it.
             seg_.active = true;
             seg_.is_upload = true;
             seg_.complete_access = complete_access;
@@ -975,15 +1327,16 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
             seg_.offset = first_chunk;
             seg_.buffer = std::move(val);
         }
-
-        send_reply(MailboxType::CoE, resp);
         return;
     }
 
     // 4. Upload Segment Request (CCS = 3)
     if (ccs == 3U) {
         if (!seg_.active || !seg_.is_upload) {
-            send_sdo_abort(seg_.index, seg_.sub_index, sdo_abort::kCommandSpecifierInvalid, send_reply);
+            const uint16_t old_index = seg_.index;
+            const uint8_t old_sub = seg_.sub_index;
+            seg_ = SegmentedState{};  // wrong-direction/malformed segment kills the session
+            send_sdo_abort(old_index, old_sub, sdo_abort::kCommandSpecifierInvalid, send_reply);
             return;
         }
         const uint8_t toggle = static_cast<uint8_t>((cmd_byte >> 4U) & 0x01U);
@@ -1025,13 +1378,14 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
             resp.insert(resp.end(), 7U - chunk, 0U);
         }
 
+        // Same rule as downloads: only consume the segment (offset/toggle/
+        // completion) after the reply has actually been queued.
+        if (!send_reply(MailboxType::CoE, resp)) return;
         seg_.offset += chunk;
         seg_.expected_toggle ^= 1U;
         if (is_last) {
             seg_.active = false;
         }
-
-        send_reply(MailboxType::CoE, resp);
         return;
     }
 
@@ -1046,24 +1400,9 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
 }
 
 void CoeEngine::handle_sdo_info(std::span<const uint8_t> info, const SendReplyFn& send_reply) {
-    // SDO Info header: OpCode (1B), Incomplete/Reserved (1B), FragmentsLeft (2B)
-    if (info.size() < 4U) {
+    auto send_info_error = [&](uint32_t abort_code) -> bool {
         std::vector<uint8_t> resp;
-        write_coe_header(resp, kCoeServiceSdoInfo);
-        resp.push_back(kSdoInfoErrorResp);
-        resp.push_back(0U);
-        resp.push_back(0U);
-        resp.push_back(0U);
-        const std::size_t off = resp.size();
-        resp.resize(off + 4U);
-        proto::write_u32_le(resp.data() + off, sdo_abort::kCommandSpecifierInvalid);
-        send_reply(MailboxType::CoE, resp);
-        return;
-    }
-    const uint8_t opcode = static_cast<uint8_t>(info[0] & 0x7FU);
-
-    auto send_info_error = [&](uint32_t abort_code) {
-        std::vector<uint8_t> resp;
+        resp.reserve(10U);
         write_coe_header(resp, kCoeServiceSdoInfo);
         resp.push_back(kSdoInfoErrorResp);
         resp.push_back(0U);
@@ -1072,27 +1411,37 @@ void CoeEngine::handle_sdo_info(std::span<const uint8_t> info, const SendReplyFn
         const std::size_t off = resp.size();
         resp.resize(off + 4U);
         proto::write_u32_le(resp.data() + off, abort_code);
-        send_reply(MailboxType::CoE, resp);
+        return send_reply(MailboxType::CoE, resp);
     };
 
-    if (opcode == kSdoInfoGetOdListReq && info.size() >= 6U) {
+    auto tx_budget = [&]() -> std::pair<std::size_t, std::size_t> {
+        if (tx_budget_provider_) return tx_budget_provider_();
+        return {EscCore::kMaxMailboxTxQueue, EscCore::kMaxMailboxTxQueueBytes};
+    };
+
+    // SDO Info header: OpCode (1B), Incomplete/Reserved (1B), FragmentsLeft (2B)
+    if (info.size() < 4U) {
+        send_info_error(sdo_abort::kCommandSpecifierInvalid);
+        return;
+    }
+    const uint8_t opcode = static_cast<uint8_t>(info[0] & 0x7FU);
+
+    if (opcode == kSdoInfoGetOdListReq) {
+        if (info.size() < 6U) {
+            send_info_error(sdo_abort::kCommandSpecifierInvalid);
+            return;
+        }
         const uint16_t list_type = proto::read_u16_le(info.data() + 4);
         if (list_type > 3U) {
-            // Types 4..7 require semantics (storage/manufacturer/profile
-            // filters) not modeled by Phase 1.  Returning an empty success
-            // list would falsely tell a master the device has no objects.
+            // Types 4..5 (stored for replacement / startup parameters) are
+            // not modeled by Phase 1.  Returning an empty success list would
+            // falsely tell a master the device has no such objects.
             send_info_error(sdo_abort::kValueRangeExceeded);
             return;
         }
-        std::vector<uint16_t> indices;
         if (list_type == 0U) {
-            // ETG.1000.6: the first 16-bit word after FragmentsLeft is the
-            // echoed ListType (Wireshark: "Info List Type: 0x0000"), followed
-            // by the five uint16 lengths (List 1..5).  SOEM's OD-list reader
-            // likewise skips one 16-bit word (offset=1 in ethercatcoe.c).
-            // The complete reply is 24 bytes including the 6-byte mailbox
-            // header; a smaller SM1 must get a diagnosable Info Error rather
-            // than a silently dropped response.
+            // ListType 0 is NOT an index list: it is an echoed ListType word
+            // followed by five 16-bit object counts (List 1..5).
             if (effective_mailbox_bytes() < 24U) {
                 send_info_error(sdo_abort::kDataTypeTooHigh);
                 return;
@@ -1100,15 +1449,18 @@ void CoeEngine::handle_sdo_info(std::span<const uint8_t> info, const SendReplyFn
             uint16_t rx_cnt = 0;
             uint16_t tx_cnt = 0;
             for (const auto& [idx, obj] : od_.objects()) {
+                (void)idx;
                 bool rx_m = false;
                 bool tx_m = false;
                 for (const auto& [s, e] : obj.subs) {
+                    (void)s;
                     if (e.rx_pdo_mappable) rx_m = true;
                     if (e.tx_pdo_mappable) tx_m = true;
                 }
                 if (rx_m) ++rx_cnt;
                 if (tx_m) ++tx_cnt;
             }
+            const std::size_t total = od_.objects().size();
             std::vector<uint8_t> resp;
             write_coe_header(resp, kCoeServiceSdoInfo);
             resp.push_back(kSdoInfoGetOdListResp);
@@ -1118,23 +1470,34 @@ void CoeEngine::handle_sdo_info(std::span<const uint8_t> info, const SendReplyFn
             const std::size_t off = resp.size();
             resp.resize(off + 12U, 0U);
             proto::write_u16_le(resp.data() + off + 0, 0U);
-            proto::write_u16_le(resp.data() + off + 2, static_cast<uint16_t>(od_.objects().size()));
+            proto::write_u16_le(resp.data() + off + 2, static_cast<uint16_t>(std::min<std::size_t>(total, 0xFFFFU)));
             proto::write_u16_le(resp.data() + off + 4, rx_cnt);
             proto::write_u16_le(resp.data() + off + 6, tx_cnt);
             send_reply(MailboxType::CoE, resp);
             return;
         }
+
+        std::vector<uint16_t> indices;
         for (const auto& [idx, obj] : od_.objects()) {
             bool include = (list_type == 1U);
             if (list_type == 2U) {
-                for (const auto& [s, e] : obj.subs) if (e.rx_pdo_mappable) include = true;
+                for (const auto& [s, e] : obj.subs) {
+                    (void)s;
+                    if (e.rx_pdo_mappable) include = true;
+                }
             } else if (list_type == 3U) {
-                for (const auto& [s, e] : obj.subs) if (e.tx_pdo_mappable) include = true;
+                for (const auto& [s, e] : obj.subs) {
+                    (void)s;
+                    if (e.tx_pdo_mappable) include = true;
+                }
             }
             if (include) indices.push_back(idx);
         }
 
-        // Fragment across mailbox messages using live SM1 size (6 mbx + 2 coe + 4 info + 2 listType = 14B)
+        // Fragment across mailbox messages using live SM1 size (6 mbx + 2 coe
+        // + 4 info + 2 listType = 14B).  Continuation fragments do not carry
+        // the list type; using the first-fragment capacity uniformly keeps the
+        // calculation simple and always fits.
         const uint16_t mbx_cap = effective_mailbox_bytes();
         if (mbx_cap < 16U) {
             send_info_error(sdo_abort::kDataTypeTooHigh);
@@ -1142,24 +1505,17 @@ void CoeEngine::handle_sdo_info(std::span<const uint8_t> info, const SendReplyFn
         }
         const std::size_t max_body = static_cast<std::size_t>(mbx_cap - 14U);
         const std::size_t max_per_frag = std::max<std::size_t>(1U, max_body / 2U);
-        const std::size_t total_frags = std::max<std::size_t>(1U, (indices.size() + max_per_frag - 1U) / max_per_frag);
+        const std::size_t total_frags = std::max<std::size_t>(
+            1U, (indices.size() + max_per_frag - 1U) / max_per_frag);
 
-        // Do not start an ODList response unless every fragment fits in the
-        // bounded mailbox TX queue.  Partially queued lists followed by a
-        // dropped fragment leave the master with a silently truncated list.
         std::size_t total_wire_bytes = 0U;
         for (std::size_t f = 0; f < total_frags; ++f) {
-            const std::size_t count = std::min(indices.size(), (f + 1U) * max_per_frag) -
-                                      f * max_per_frag;
-            total_wire_bytes += 6U + 6U + (f == 0U ? 2U : 0U) + count * 2U;
+            const std::size_t start = f * max_per_frag;
+            const std::size_t end = std::min(indices.size(), start + max_per_frag);
+            total_wire_bytes += kMailboxHeaderSize + 6U + (f == 0U ? 2U : 0U) +
+                                (end - start) * 2U;
         }
-        std::size_t free_slots = EscCore::kMaxMailboxTxQueue;
-        std::size_t free_bytes = EscCore::kMaxMailboxTxQueueBytes;
-        if (tx_budget_provider_) {
-            const auto budget = tx_budget_provider_();
-            free_slots = budget.first;
-            free_bytes = budget.second;
-        }
+        const auto [free_slots, free_bytes] = tx_budget();
         if (total_frags > free_slots || total_wire_bytes > free_bytes) {
             send_info_error(sdo_abort::kDataTypeTooHigh);
             return;
@@ -1184,12 +1540,16 @@ void CoeEngine::handle_sdo_info(std::span<const uint8_t> info, const SendReplyFn
                 resp.push_back(static_cast<uint8_t>(indices[i] & 0xFFU));
                 resp.push_back(static_cast<uint8_t>((indices[i] >> 8U) & 0xFFU));
             }
-            send_reply(MailboxType::CoE, resp);
+            if (!send_reply(MailboxType::CoE, resp)) return;
         }
         return;
     }
 
-    if (opcode == kSdoInfoGetObjDescReq && info.size() >= 6U) {
+    if (opcode == kSdoInfoGetObjDescReq) {
+        if (info.size() < 6U) {
+            send_info_error(sdo_abort::kCommandSpecifierInvalid);
+            return;
+        }
         const uint16_t index = proto::read_u16_le(info.data() + 4);
         const auto* obj = od_.find_object(index);
         if (!obj) {
@@ -1199,33 +1559,69 @@ void CoeEngine::handle_sdo_info(std::span<const uint8_t> info, const SendReplyFn
         uint8_t max_sub = 0;
         if (!obj->subs.empty()) max_sub = obj->subs.rbegin()->first;
 
-        std::vector<uint8_t> resp;
-        write_coe_header(resp, kCoeServiceSdoInfo);
-        resp.push_back(kSdoInfoGetObjDescResp);
-        resp.push_back(0U);
-        resp.push_back(0U);
-        resp.push_back(0U);
-        const std::size_t off = resp.size();
-        resp.resize(off + 6U, 0U);
-        proto::write_u16_le(resp.data() + off + 0, obj->index);
-        proto::write_u16_le(resp.data() + off + 2, obj->data_type);
-        resp[off + 4] = max_sub;
-        resp[off + 5] = obj->object_code;
+        // Fixed part: Index(2) DataType(2) MaxSub(1) ObjectCode(1).
+        std::vector<uint8_t> fixed;
+        fixed.reserve(6U);
+        fixed.push_back(static_cast<uint8_t>(obj->index & 0xFFU));
+        fixed.push_back(static_cast<uint8_t>((obj->index >> 8U) & 0xFFU));
+        fixed.push_back(static_cast<uint8_t>(obj->data_type & 0xFFU));
+        fixed.push_back(static_cast<uint8_t>((obj->data_type >> 8U) & 0xFFU));
+        fixed.push_back(max_sub);
+        fixed.push_back(obj->object_code);
+
         const uint16_t mbx_cap = effective_mailbox_bytes();
-        const std::size_t max_name = (mbx_cap > kMailboxHeaderSize + resp.size())
-                                         ? (mbx_cap - kMailboxHeaderSize - resp.size())
-                                         : 0U;
-        if (obj->name.size() > max_name) {
+        if (mbx_cap < kMailboxHeaderSize + 2U + 4U + 6U) {
             send_info_error(sdo_abort::kDataTypeTooHigh);
             return;
         }
-        const std::size_t name_len = obj->name.size();
-        resp.insert(resp.end(), obj->name.begin(), obj->name.begin() + static_cast<std::ptrdiff_t>(name_len));
-        send_reply(MailboxType::CoE, resp);
+        const std::size_t per_frag = static_cast<std::size_t>(mbx_cap) -
+                                     kMailboxHeaderSize - 2U - 4U - 6U;
+        if (!obj->name.empty() && per_frag == 0U) {
+            send_info_error(sdo_abort::kDataTypeTooHigh);
+            return;
+        }
+        const std::size_t total_frags = obj->name.empty()
+                                            ? 1U
+                                            : (obj->name.size() + per_frag - 1U) / per_frag;
+        std::size_t total_wire_bytes = 0U;
+        for (std::size_t f = 0; f < total_frags; ++f) {
+            const std::size_t start = f * per_frag;
+            const std::size_t end = std::min(obj->name.size(), start + per_frag);
+            total_wire_bytes += kMailboxHeaderSize + 2U + 4U + 6U + (end - start);
+        }
+        const auto [free_slots, free_bytes] = tx_budget();
+        if (total_frags > free_slots || total_wire_bytes > free_bytes) {
+            send_info_error(sdo_abort::kDataTypeTooHigh);
+            return;
+        }
+        for (std::size_t f = 0; f < total_frags; ++f) {
+            const std::size_t start = f * per_frag;
+            const std::size_t end = obj->name.empty()
+                                        ? 0U
+                                        : std::min(obj->name.size(), start + per_frag);
+            const uint16_t frags_left = static_cast<uint16_t>(total_frags - 1U - f);
+            std::vector<uint8_t> resp;
+            write_coe_header(resp, kCoeServiceSdoInfo);
+            resp.push_back(static_cast<uint8_t>(kSdoInfoGetObjDescResp | (frags_left > 0 ? 0x80U : 0x00U)));
+            resp.push_back(0U);
+            resp.push_back(static_cast<uint8_t>(frags_left & 0xFFU));
+            resp.push_back(static_cast<uint8_t>((frags_left >> 8U) & 0xFFU));
+            // Every fragment repeats the fixed object description header and
+            // carries the next Name slice.  This is what the SDO Info
+            // fragmentation format expects (fragments_left orders them).
+            resp.insert(resp.end(), fixed.begin(), fixed.end());
+            resp.insert(resp.end(), obj->name.begin() + static_cast<std::ptrdiff_t>(start),
+                        obj->name.begin() + static_cast<std::ptrdiff_t>(end));
+            if (!send_reply(MailboxType::CoE, resp)) return;
+        }
         return;
     }
 
-    if (opcode == kSdoInfoGetEntDescReq && info.size() >= 8U) {
+    if (opcode == kSdoInfoGetEntDescReq) {
+        if (info.size() < 8U) {
+            send_info_error(sdo_abort::kCommandSpecifierInvalid);
+            return;
+        }
         const uint16_t index = proto::read_u16_le(info.data() + 4);
         const uint8_t sub = info[6];
         const auto* ent = od_.find_entry(index, sub);
@@ -1237,31 +1633,62 @@ void CoeEngine::handle_sdo_info(std::span<const uint8_t> info, const SendReplyFn
         if (ent->rx_pdo_mappable) obj_access = static_cast<uint16_t>(obj_access | 0x0040U);
         if (ent->tx_pdo_mappable) obj_access = static_cast<uint16_t>(obj_access | 0x0080U);
 
-        std::vector<uint8_t> resp;
-        write_coe_header(resp, kCoeServiceSdoInfo);
-        resp.push_back(kSdoInfoGetEntDescResp);
-        resp.push_back(0U);
-        resp.push_back(0U);
-        resp.push_back(0U);
-        const std::size_t off = resp.size();
-        resp.resize(off + 10U, 0U);
-        proto::write_u16_le(resp.data() + off + 0, index);
-        resp[off + 2] = sub;
-        resp[off + 3] = 0U;  // ValueInfo
-        proto::write_u16_le(resp.data() + off + 4, ent->data_type);
-        proto::write_u16_le(resp.data() + off + 6, ent->bit_length);
-        proto::write_u16_le(resp.data() + off + 8, obj_access);
+        // Fixed part: Index(2) Sub(1) ValueInfo(1) DataType(2) BitLen(2) Access(2).
+        std::vector<uint8_t> fixed;
+        fixed.reserve(10U);
+        fixed.push_back(static_cast<uint8_t>(index & 0xFFU));
+        fixed.push_back(static_cast<uint8_t>((index >> 8U) & 0xFFU));
+        fixed.push_back(sub);
+        fixed.push_back(0U);  // ValueInfo
+        fixed.push_back(static_cast<uint8_t>(ent->data_type & 0xFFU));
+        fixed.push_back(static_cast<uint8_t>((ent->data_type >> 8U) & 0xFFU));
+        fixed.push_back(static_cast<uint8_t>(ent->bit_length & 0xFFU));
+        fixed.push_back(static_cast<uint8_t>((ent->bit_length >> 8U) & 0xFFU));
+        fixed.push_back(static_cast<uint8_t>(obj_access & 0xFFU));
+        fixed.push_back(static_cast<uint8_t>((obj_access >> 8U) & 0xFFU));
+
         const uint16_t mbx_cap = effective_mailbox_bytes();
-        const std::size_t max_name = (mbx_cap > kMailboxHeaderSize + resp.size())
-                                         ? (mbx_cap - kMailboxHeaderSize - resp.size())
-                                         : 0U;
-        if (ent->name.size() > max_name) {
+        if (mbx_cap < kMailboxHeaderSize + 2U + 4U + 10U) {
             send_info_error(sdo_abort::kDataTypeTooHigh);
             return;
         }
-        const std::size_t name_len = ent->name.size();
-        resp.insert(resp.end(), ent->name.begin(), ent->name.begin() + static_cast<std::ptrdiff_t>(name_len));
-        send_reply(MailboxType::CoE, resp);
+        const std::size_t per_frag = static_cast<std::size_t>(mbx_cap) -
+                                     kMailboxHeaderSize - 2U - 4U - 10U;
+        if (!ent->name.empty() && per_frag == 0U) {
+            send_info_error(sdo_abort::kDataTypeTooHigh);
+            return;
+        }
+        const std::size_t total_frags = ent->name.empty()
+                                            ? 1U
+                                            : (ent->name.size() + per_frag - 1U) / per_frag;
+        std::size_t total_wire_bytes = 0U;
+        for (std::size_t f = 0; f < total_frags; ++f) {
+            const std::size_t start = f * per_frag;
+            const std::size_t end = std::min(ent->name.size(), start + per_frag);
+            total_wire_bytes += kMailboxHeaderSize + 2U + 4U + 10U + (end - start);
+        }
+        const auto [free_slots, free_bytes] = tx_budget();
+        if (total_frags > free_slots || total_wire_bytes > free_bytes) {
+            send_info_error(sdo_abort::kDataTypeTooHigh);
+            return;
+        }
+        for (std::size_t f = 0; f < total_frags; ++f) {
+            const std::size_t start = f * per_frag;
+            const std::size_t end = ent->name.empty()
+                                        ? 0U
+                                        : std::min(ent->name.size(), start + per_frag);
+            const uint16_t frags_left = static_cast<uint16_t>(total_frags - 1U - f);
+            std::vector<uint8_t> resp;
+            write_coe_header(resp, kCoeServiceSdoInfo);
+            resp.push_back(static_cast<uint8_t>(kSdoInfoGetEntDescResp | (frags_left > 0 ? 0x80U : 0x00U)));
+            resp.push_back(0U);
+            resp.push_back(static_cast<uint8_t>(frags_left & 0xFFU));
+            resp.push_back(static_cast<uint8_t>((frags_left >> 8U) & 0xFFU));
+            resp.insert(resp.end(), fixed.begin(), fixed.end());
+            resp.insert(resp.end(), ent->name.begin() + static_cast<std::ptrdiff_t>(start),
+                        ent->name.begin() + static_cast<std::ptrdiff_t>(end));
+            if (!send_reply(MailboxType::CoE, resp)) return;
+        }
         return;
     }
 

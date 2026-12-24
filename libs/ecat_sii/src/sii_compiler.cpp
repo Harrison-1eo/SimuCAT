@@ -100,6 +100,9 @@ std::vector<uint8_t> build_pdo_category_payload(const std::vector<esi::EsiPdo>& 
         const uint8_t name_idx = str_tab.intern(pdo.name);
         uint16_t flags = 0;
         if (pdo.mandatory) flags = static_cast<uint16_t>(flags | 0x0001U);
+        // ETG.1000.6 PDO flags bit 1 ("PDO is Default"). Any PDO explicitly
+        // assigned to a SyncManager is the default mapping for that SM.
+        if (pdo.sm >= 0) flags = static_cast<uint16_t>(flags | 0x0002U);
         if (pdo.fixed) flags = static_cast<uint16_t>(flags | 0x0010U);
 
         const std::size_t hdr_off = out.size();
@@ -171,8 +174,21 @@ SiiCompileResult SiiCompiler::compile_checked(const esi::EsiDevice& device,
     if (const std::string capability = esi::phase1_device_error(device); !capability.empty()) {
         return fail(capability);
     }
-    auto validate_pdos = [&fail](const std::vector<esi::EsiPdo>& pdos) -> bool {
+    auto validate_pdos = [&fail](const std::vector<esi::EsiPdo>& pdos, bool rx,
+                                 std::set<uint16_t>& seen) -> bool {
         for (const auto& pdo : pdos) {
+            const bool index_in_range =
+                rx ? (pdo.index >= 0x1600U && pdo.index <= 0x17FFU)
+                   : (pdo.index >= 0x1A00U && pdo.index <= 0x1BFFU);
+            if (!index_in_range) {
+                fail(std::string(rx ? "RxPDO" : "TxPDO") +
+                     " index is outside its standard PDO mapping range");
+                return false;
+            }
+            if (!seen.insert(pdo.index).second) {
+                fail("duplicate PDO index " + std::to_string(pdo.index));
+                return false;
+            }
             if (pdo.entries.size() > 255U) {
                 fail("PDO has more than 255 entries");
                 return false;
@@ -180,7 +196,9 @@ SiiCompileResult SiiCompiler::compile_checked(const esi::EsiDevice& device,
         }
         return true;
     };
-    if (!validate_pdos(device.tx_pdos) || !validate_pdos(device.rx_pdos)) {
+    std::set<uint16_t> compiled_pdo_indices;
+    if (!validate_pdos(device.tx_pdos, false, compiled_pdo_indices) ||
+        !validate_pdos(device.rx_pdos, true, compiled_pdo_indices)) {
         return result;
     }
 
@@ -382,6 +400,14 @@ SiiCompileResult SiiCompiler::compile_checked(const esi::EsiDevice& device,
     proto::write_u16_le(img.data() + 0x7C,
                         static_cast<uint16_t>(size_kbit > 0U ? size_kbit - 1U : 0U));
 
+    // Never hand out an image that our own parser would reject (for example
+    // duplicate PDO indices or malformed string references). This also makes
+    // the compiler/parser contract explicit for future category additions.
+    const auto self = SiiCompiler::parse(std::span<const uint8_t>(img.data(), img.size()));
+    if (!self.valid || !self.structure_ok || !self.crc_ok) {
+        return fail("compiled SII failed self-validation: " + self.error);
+    }
+
     result.ok = true;
     result.error.clear();
     result.image = std::move(img);
@@ -392,6 +418,14 @@ SiiSummary SiiCompiler::parse(std::span<const uint8_t> image) {
     SiiSummary out;
     if (image.size() < 128U) {
         out.error = "SII image is shorter than the 128-byte fixed header";
+        return out;
+    }
+    if (image.size() > 65536U) {
+        out.error = "SII image exceeds the 64 KiB EEPROM limit";
+        return out;
+    }
+    if ((image.size() % 128U) != 0U) {
+        out.error = "SII image size is not a multiple of the 128-byte EEPROM block";
         return out;
     }
 
@@ -411,6 +445,16 @@ SiiSummary SiiCompiler::parse(std::span<const uint8_t> image) {
     out.tx_mbox_size = proto::read_u16_le(image.data() + 0x36);
     out.mbox_protocols = proto::read_u16_le(image.data() + 0x38);
     out.eeprom_size_kbit = static_cast<uint32_t>(proto::read_u16_le(image.data() + 0x7C)) + 1U;
+    if (out.eeprom_size_kbit == 0U || out.eeprom_size_kbit > 512U) {
+        out.error = "SII header declares an EEPROM size outside the 1..512 Kbit range";
+        return out;
+    }
+    if (static_cast<uint64_t>(out.eeprom_size_kbit) * 128ULL != image.size()) {
+        out.error = "SII header declares " +
+                    std::to_string(static_cast<uint64_t>(out.eeprom_size_kbit) * 128ULL) +
+                    " bytes but the image has " + std::to_string(image.size()) + " bytes";
+        return out;
+    }
 
     struct Category {
         uint16_t type;
@@ -477,7 +521,10 @@ SiiSummary SiiCompiler::parse(std::span<const uint8_t> image) {
 
     // First pass: strings must be available before names in the other categories resolve.
     for (const auto& cat : categories) {
-        if (cat.type != kCatStrings || cat.payload.empty()) continue;
+        if (cat.type != kCatStrings) continue;
+        if (cat.payload.empty()) {
+            return malformed("STRINGS category has no string-count byte");
+        }
         const uint8_t count = cat.payload[0];
         std::size_t sp = 1U;
         for (std::size_t i = 0; i < count; ++i) {
@@ -510,11 +557,26 @@ SiiSummary SiiCompiler::parse(std::span<const uint8_t> image) {
             if (cat.payload.size() != 32U) {
                 return malformed("GENERAL category must be exactly 32 bytes");
             }
+            for (std::size_t i = 0U; i < 4U; ++i) {
+                if (cat.payload[i] > out.strings.size()) {
+                    return malformed("GENERAL category string index is out of range");
+                }
+            }
             pending_name_idx = cat.payload[3];
             out.coe_details = cat.payload[5];
         } else if (cat.type == kCatFmmu) {
-            for (uint8_t b : cat.payload) {
-                if (b != 0U && b != 0xFFU) out.fmmus.push_back(b);
+            for (std::size_t i = 0U; i < cat.payload.size(); ++i) {
+                const uint8_t b = cat.payload[i];
+                if (b <= 3U) {
+                    if (b != 0U) out.fmmus.push_back(b);
+                    continue;
+                }
+                if (b == 0xFFU && i + 1U == cat.payload.size()) {
+                    // Word padding of an odd number of FMMU type bytes (at
+                    // most one byte, since category payloads are 16-bit aligned).
+                    break;
+                }
+                return malformed("FMMU category contains an invalid FMMU type");
             }
         } else if (cat.type == kCatSyncM) {
             if ((cat.payload.size() % 8U) != 0U) {
@@ -532,6 +594,9 @@ SiiSummary SiiCompiler::parse(std::span<const uint8_t> image) {
                 }
                 out.sync_managers.push_back(sm);
             }
+            if (out.sync_managers.size() > 8U) {
+                return malformed("SII defines more than 8 SyncManagers");
+            }
         } else if (cat.type == kCatTxPdo || cat.type == kCatRxPdo) {
             auto& target = (cat.type == kCatTxPdo) ? out.tx_pdos : out.rx_pdos;
             std::size_t off = 0;
@@ -541,8 +606,17 @@ SiiSummary SiiCompiler::parse(std::span<const uint8_t> image) {
                 }
                 SiiParsedPdo pdo;
                 pdo.index = proto::read_u16_le(cat.payload.data() + off + 0U);
+                const bool index_in_range =
+                    (cat.type == kCatRxPdo)
+                        ? (pdo.index >= 0x1600U && pdo.index <= 0x17FFU)
+                        : (pdo.index >= 0x1A00U && pdo.index <= 0x1BFFU);
+                if (!index_in_range) {
+                    return malformed("PDO index is outside its standard mapping range");
+                }
                 const uint8_t nentries = cat.payload[off + 2U];
                 pdo.sync_manager = cat.payload[off + 3U];
+                pdo.flags = proto::read_u16_le(cat.payload.data() + off + 6U);
+                pdo.pdo_default = (pdo.flags & 0x0002U) != 0U;
                 const uint8_t pdo_name_idx = cat.payload[off + 5U];
                 if (pdo_name_idx != 0U && pdo_name_idx > out.strings.size()) {
                     return malformed("PDO name string index is out of range");
@@ -573,13 +647,69 @@ SiiSummary SiiCompiler::parse(std::span<const uint8_t> image) {
             if ((cat.payload.size() % 24U) != 0U) {
                 return malformed("DC category size is not a multiple of 24 bytes");
             }
+            for (std::size_t off = 0U; off < cat.payload.size(); off += 24U) {
+                const uint8_t dc_name_idx = cat.payload[off + 18U];
+                const uint8_t dc_desc_idx = cat.payload[off + 19U];
+                if (dc_name_idx != 0U && dc_name_idx > out.strings.size()) {
+                    return malformed("DC operation mode name string index is out of range");
+                }
+                if (dc_desc_idx != 0U && dc_desc_idx > out.strings.size()) {
+                    return malformed("DC operation mode description string index is out of range");
+                }
+            }
         }
     }
 
-    const auto validate_pdo_summary = [&out, &malformed](
+    for (std::size_t i = 0U; i < out.sync_managers.size(); ++i) {
+        const auto& sm = out.sync_managers[i];
+        const bool enabled = (sm.enable & 0x01U) != 0U && sm.default_size > 0U;
+        if (!enabled) continue;
+        const uint64_t begin = sm.start_address;
+        const uint64_t end = begin + sm.default_size;
+        if (begin < 0x1000ULL || end > 0x5000ULL || end < begin) {
+            return malformed("SyncManager lies outside the process data RAM");
+        }
+        const bool mailbox = (sm.control_byte & 0x03U) == 0x02U;
+        const bool ecat_writes = (sm.control_byte & 0x0CU) == 0x04U;
+        switch (sm.type) {
+            case esi::SyncManagerType::MBoxOut:
+                if (!mailbox || !ecat_writes || sm.default_size < 24U) {
+                    return malformed("MBoxOut SyncManager has an invalid mode, direction or size");
+                }
+                break;
+            case esi::SyncManagerType::MBoxIn:
+                if (!mailbox || ecat_writes || sm.default_size < 24U) {
+                    return malformed("MBoxIn SyncManager has an invalid mode, direction or size");
+                }
+                break;
+            case esi::SyncManagerType::Outputs:
+                if (mailbox || !ecat_writes) {
+                    return malformed("Outputs SyncManager has an invalid mode or direction");
+                }
+                break;
+            case esi::SyncManagerType::Inputs:
+                if (mailbox || ecat_writes) {
+                    return malformed("Inputs SyncManager has an invalid mode or direction");
+                }
+                break;
+            case esi::SyncManagerType::Unused:
+                break;
+        }
+        for (std::size_t j = 0U; j < i; ++j) {
+            const auto& other = out.sync_managers[j];
+            if ((other.enable & 0x01U) == 0U || other.default_size == 0U) continue;
+            const uint64_t other_begin = other.start_address;
+            const uint64_t other_end = other_begin + other.default_size;
+            if (begin < other_end && other_begin < end) {
+                return malformed("SyncManagers overlap in the process data RAM");
+            }
+        }
+    }
+
+    std::set<uint16_t> seen_indices;
+    const auto validate_pdo_summary = [&out, &malformed, &seen_indices](
                                           const std::vector<SiiParsedPdo>& pdos,
                                           bool rx) -> SiiSummary {
-        std::set<uint16_t> seen_indices;
         for (const auto& pdo : pdos) {
             if (!seen_indices.insert(pdo.index).second) {
                 return malformed("duplicate PDO index in SII categories");

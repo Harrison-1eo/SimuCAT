@@ -213,8 +213,10 @@ TEST_CASE("CiA 402 option and configuration object validation") {
 
     const std::array<uint8_t, 2> option6{6U, 0U};
     const std::array<uint8_t, 2> option2{2U, 0U};
-    CHECK_EQ(qs->on_write(option6), sim::sdo_abort::kValueRangeExceeded);
+    CHECK_EQ(qs->on_write(option6), 0U);
     CHECK_EQ(qs->on_write(option2), 0U);
+    // 605Eh is documented by the vendor as -5..4; option 6 is not valid
+    // for the fault-reaction object even though 605Ah defines it.
     CHECK_EQ(fr->on_write(option6), sim::sdo_abort::kValueRangeExceeded);
     CHECK_EQ(fr->on_write(option2), 0U);
 
@@ -627,9 +629,13 @@ TEST_CASE("PcapRecorder atomic output refuses overwrite/symlink and enforces byt
     {
         proto::PcapRecorder rec;
         REQUIRE(rec.open_atomic(quota_path.string(), false, false, 32U));
-        CHECK(!rec.write_packet(1'000'000ULL, frame));
-        CHECK(!rec.close());
-        CHECK(!fs::exists(quota_path));
+        // Reaching the quota stops appending but is not a bus/capture-write
+        // failure: the server keeps running and close publishes the valid prefix.
+        CHECK(rec.write_packet(1'000'000ULL, frame));
+        CHECK(rec.quota_reached());
+        CHECK(rec.close());
+        REQUIRE(fs::exists(quota_path));
+        CHECK(fs::file_size(quota_path) >= 24U);
     }
     const auto abort_path = dir / "abort.pcap";
     {

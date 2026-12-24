@@ -90,7 +90,7 @@ void MailboxRouter::on_sm0_receive(std::span<const uint8_t> sm0_raw) {
     }
 
     auto reply_fn = [this, reply_addr](MailboxType type, std::span<const uint8_t> body) {
-        send_mailbox(type, reply_addr, body);
+        return send_mailbox(type, reply_addr, body);
     };
     handlers_[idx]->on_mailbox_message(hdr, payload, reply_fn);
 }
