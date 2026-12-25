@@ -82,10 +82,10 @@ here.
     window/timeout, first-enable jump protection and brake release/engage
     delays.  CSP acceleration limits come from the YAML servo configuration and
     are gear-scaled; 60C5h/60C6h remain exposed as UDINT compatibility objects
-    for unimplemented profile modes.  605Ch disable-operation options -4/-2/1
-    ramp stop and -3/-1/0 stop immediately; the unsupported 6084/609Ah ramp is
-    conservatively approximated by 6085h.  60B0h/60B1h/60B2h offsets and the
-    607Eh bit-7 CSP position polarity are applied.
+    for unimplemented profile modes.  605Ch disable-operation option -4 uses
+    the 6085h ramp; -3/-1/0 stop immediately.  -2/+1 (which need the unmodeled
+    6084h/609Ah ramp) are rejected with 06090030.  60B0h/60B1h/60B2h offsets
+    and the 607Eh bit-7 CSP position polarity are applied.
     Directional/absolute torque limits (60E0h/60E1h/6072h), 60FEh logical
     digital outputs (DO1..DO3 bits, gated by manual extension 2004h:5Ah == 2),
     implemented quick-stop/fault-reaction option codes and two-channel touch
@@ -223,11 +223,15 @@ simucat run --topology devices/topologies/lexium18me_3axis_csp.yaml \
     --peer-ip 127.0.0.1 --peer-port 34981 --pcap run.pcap
 ```
 
-`--cycles` is the number of motion cycles after the 60-cycle enable/brake
-lead-in; it accepts **50..500** (default 50).  The reference demo requires the
-three axes to finish within a fixed 131,072-count tolerance of the commanded
-trajectory and raises its own follow-up checks; relaxing the YAML
-`following_error_window` cannot make a non-tracking run succeed.
+`--cycles` is the number of motion cycles after the enable/brake lead-in
+(60 cycles at 1 ms; the lead-in is time-scaled for shorter legal cycles); it
+accepts **50..500** (default 50).  The reference demo requires the three axes
+to finish within a fixed 65,536-count tolerance of the commanded trajectory
+and raises its own follow-up checks; relaxing the YAML `following_error_window`
+cannot make a non-tracking run succeed.  Sub-ms legal cycles (for example the
+125 us multiple) use an acceleration-time-bounded lower reference speed so the
+same three-axis acceptance is meaningful; the 1 ms reference trajectory stays
+unchanged.
 
 `--pcap` never truncates an existing file unless `--force` is supplied.  PCAP
 output is written to a private temporary file, fsynced and atomically published

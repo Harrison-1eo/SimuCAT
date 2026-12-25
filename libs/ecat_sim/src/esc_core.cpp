@@ -332,6 +332,7 @@ bool EscCore::load_sii_image(std::vector<uint8_t> image) {
 
 void EscCore::begin_frame() {
     in_frame_ = true;
+    dc_latch_requested_ = false;
     pd_rx_pending_ = false;
     pd_rx_pending_freerun_ = false;
     // ET1100 Table 65: SII Write Enable is automatically cleared at the next
@@ -401,6 +402,7 @@ bool EscCore::set_dc_sync0_cycle_time_ns(uint32_t cycle_time_ns) {
     proto::write_u32_le(&mem_[0x09A0], cycle_time_ns);
     dc_.sync0_cycle_time_ns = cycle_time_ns;
     restart_dc_sync0_schedule();
+    if (dc_.sync0_active()) dc_.sync0_first_pulse_pending = true;
     if (dc_.sync1_active() && dc_.sync1_count == 0U) {
         dc_.sync1_first_pulse_pending = true;
     }
@@ -1054,10 +1056,23 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
     // read-only.
     if (ranges_overlap(ado, in.size(), 0x0800U, 0x0040U)) {
         for (std::size_t i = 0; i < kMaxSm; ++i) {
-            if (!read_sm(i).enabled()) continue;
+            const auto sm = read_sm(i);
+            // Use the raw Activate.0 bit, not enabled(): an activate=1 SM with
+            // length 0/1 is still in configuration-pending state and must not
+            // be editable without first clearing Activate.0.
+            if ((sm.activate & 0x01U) == 0U) continue;
             const uint16_t base = static_cast<uint16_t>(0x0800U + i * 8U);
             if (ranges_overlap(ado, in.size(), base, 6U)) return false;
         }
+    }
+
+    // Keep an atomic before/after view of SyncManager state for the
+    // SAFEOP/OP disable -> edit -> re-enable validation below.
+    std::array<uint8_t, 0x40U> sm_memory_before{};
+    std::memcpy(sm_memory_before.data(), &mem_[0x0800], sm_memory_before.size());
+    std::array<uint8_t, kMaxSm> sm_activate_before{};
+    for (std::size_t i = 0; i < kMaxSm; ++i) {
+        sm_activate_before[i] = read_sm(i).activate;
     }
 
     // ET1100: BWR/APWR/FPWR access to 0x0900 latches the port receive
@@ -1104,10 +1119,35 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
     if (!any_written) {
         return false;
     }
+
     // While an SM is disabled its configuration may be temporarily invalid:
     // masters disable the SM, write Start/Length/Control, then re-enable it.
-    // The complete layout is checked atomically on PREOP->SAFEOP (and the
-    // PREOP entry), not after every partial configuration write.
+    // In PREOP the complete layout is checked atomically on PREOP->SAFEOP (and
+    // the PREOP entry).  In SAFEOP/OP no state transition occurs on an SM
+    // Activate write, so a 0 -> 1 re-enable itself must validate the complete
+    // candidate atomically or an attacker can bypass the earlier AL gate.
+    if (al_state_ == AlState::SafeOp || al_state_ == AlState::Op) {
+        std::array<SyncManagerConfig, kMaxSm> sms_after{};
+        bool newly_activated = false;
+        for (std::size_t i = 0; i < kMaxSm; ++i) {
+            sms_after[i] = read_sm(i);
+            if ((sm_activate_before[i] & 0x01U) == 0U &&
+                (sms_after[i].activate & 0x01U) != 0U) {
+                newly_activated = true;
+            }
+        }
+        if (newly_activated) {
+            const uint16_t err = validate_sync_managers(sms_after, true, true);
+            if (err != al_status::kNoError) {
+                std::memcpy(&mem_[0x0800], sm_memory_before.data(), sm_memory_before.size());
+                al_error_ = true;
+                al_status_code_ = err;
+                update_al_status_regs();
+                return false;
+            }
+        }
+    }
+    if (dc_latch_write) dc_latch_requested_ = true;
     const uint64_t wlen = in.size();
 
     // Side-effect: AL Control (0x0120..0x0121)
@@ -1138,14 +1178,26 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
         dc_.system_time_delay_ns = proto::read_u32_le(&mem_[0x0928]);
     }
     if (ranges_overlap(ado, wlen, 0x0990U, 8U)) {
-        dc_.sync0_start_time_ns = proto::read_u64_le(&mem_[0x0990]);
-        dc_.sync0_start_programmed = true;
-        if (dc_.sync0_active()) {
-            dc_.next_sync0_time_ns = dc_.sync0_start_time_ns;
-            dc_.sync0_armed = true;
+        const uint64_t requested_start = proto::read_u64_le(&mem_[0x0990]);
+        if (dc_.sync0_active() && requested_start <= dc_.system_time_ns()) {
+            // Also reject a past start-time rewrite while SYNC0 is already
+            // running; otherwise it rewinds next_sync0_time_ns and replays a
+            // batch of historical pulses (manual p.135, AL code 0x2D).
+            al_error_ = true;
+            al_status_code_ = al_status::kSync0StartTimeError;
+            update_al_status_regs();
+            // Keep the previously accepted start/next schedule intact.
+            update_dc_system_time_regs();
+        } else {
+            dc_.sync0_start_time_ns = requested_start;
+            dc_.sync0_start_programmed = true;
+            if (dc_.sync0_active()) {
+                dc_.next_sync0_time_ns = dc_.sync0_start_time_ns;
+                dc_.sync0_armed = true;
+            }
+            pending_sync1_pulses_.clear();
+            update_dc_system_time_regs();
         }
-        pending_sync1_pulses_.clear();
-        update_dc_system_time_regs();
     }
     if (ranges_overlap(ado, wlen, 0x09A0U, 4U)) {
         dc_.sync0_cycle_time_ns = proto::read_u32_le(&mem_[0x09A0]);

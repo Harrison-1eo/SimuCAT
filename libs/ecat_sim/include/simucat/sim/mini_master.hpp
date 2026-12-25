@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -191,8 +193,18 @@ private:
         return mbx_cnt_;
     }
 
+    using Clock = std::chrono::steady_clock;
+    [[nodiscard]] Clock::time_point effective_deadline() const noexcept {
+        const auto by_recv = Clock::now() +
+                             std::chrono::milliseconds(std::max(0, recv_timeout_ms_));
+        return (operation_deadline_ && *operation_deadline_ < by_recv)
+                   ? *operation_deadline_
+                   : by_recv;
+    }
+
     ITransport& transport_;
     int recv_timeout_ms_ = 500;
+    std::optional<Clock::time_point> operation_deadline_;
     uint8_t dg_idx_ = 0;
     uint8_t mbx_cnt_ = 0;
     // Last accepted SM1 mailbox counter per station (used to reject replayed

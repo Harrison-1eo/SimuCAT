@@ -954,6 +954,32 @@ TEST_CASE("Real-hardware probe SDO sequence (6502, 1C32/1C33, 2013:6, 203F) succ
     CHECK(rig.master->request_al_state(0x1001U, sim::AlState::SafeOp));
 }
 
+TEST_CASE("SAFEOP/OP SM re-enable validates the complete candidate and rolls back") {
+    OneAxisRig rig;
+    REQUIRE(rig.configure_process_fmmus());
+    REQUIRE(rig.master->request_al_state(0x1001U, sim::AlState::SafeOp));
+    REQUIRE(rig.master->request_al_state(0x1001U, sim::AlState::Op));
+    auto& esc = rig.bus.slave(0).esc;
+
+    const std::array<uint8_t, 1> off{0U};
+    const std::array<uint8_t, 1> on{1U};
+    std::array<uint8_t, 2> zero_start{};
+    std::array<uint8_t, 2> giant_len{};
+    proto::write_u16_le(giant_len.data(), 0xFFFFU);
+    const std::array<uint8_t, 1> ctrl{0x24U};
+    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x0816U, off), 1U);
+    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x0810U, zero_start), 1U);
+    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x0812U, giant_len), 1U);
+    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x0814U, ctrl), 1U);
+    auto enable = rig.master->fpwr(0x1001U, 0x0816U, on);
+    REQUIRE(enable.has_value());
+    CHECK_EQ(*enable, 0U);  // rejected: candidate would cover the whole ESC
+    CHECK(esc.al_error());
+    CHECK(esc.al_status_code() != sim::al_status::kNoError);
+    CHECK_EQ(esc.read_sm(2).activate & 0x01U, 0U);  // rolled back to disabled state
+    CHECK(esc.al_state() == sim::AlState::Op);     // no state change on this write
+}
+
 int main() {
     return simucat::test::run_all_tests("test_release_gates");
 }

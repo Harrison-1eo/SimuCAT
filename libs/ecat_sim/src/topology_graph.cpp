@@ -279,7 +279,6 @@ void TopologyGraph::rebuild_routing_cache() {
 uint64_t TopologyGraph::forward_frame(std::size_t slave_idx,
                                       uint8_t in_port,
                                       proto::FrameView& view,
-                                      bool has_bwr_0900,
                                       uint64_t root_arrival_ns,
                                       std::size_t hops_remaining) {
     // Explicit work stack instead of C++ recursion.  A legal bounded topology
@@ -472,12 +471,14 @@ uint64_t TopologyGraph::forward_frame(std::size_t slave_idx,
                 std::max(physical_roundtrip_ns, earliest_latch[0][port] - root_arrival_ns);
         }
     }
-    if (has_bwr_0900) {
-        for (std::size_t idx = 0; idx < n; ++idx) {
-            for (uint8_t port = 0; port < 4U; ++port) {
-                if (earliest_latch[idx][port] != kNoLatch) {
-                    slaves_[idx]->esc.latch_dc_port_time(port, earliest_latch[idx][port]);
-                }
+    // Latch only the slaves that actually accepted an addressed 0x0900 write.
+    // A broadcast write sets the request on every matching slave; FPWR/APWR to
+    // one station or a non-matching WKC=0 datagram leaves other slaves alone.
+    for (std::size_t idx = 0; idx < n; ++idx) {
+        if (!slaves_[idx]->esc.consume_dc_latch_request()) continue;
+        for (uint8_t port = 0; port < 4U; ++port) {
+            if (earliest_latch[idx][port] != kNoLatch) {
+                slaves_[idx]->esc.latch_dc_port_time(port, earliest_latch[idx][port]);
             }
         }
     }
@@ -498,21 +499,6 @@ bool TopologyGraph::process_frame(std::span<uint8_t> eth_frame) {
         pcap_write_errors_.fetch_add(1U, std::memory_order_relaxed);
     }
 
-    bool has_bwr_0900 = false;
-    view->for_each_datagram([&](proto::DatagramView& dg) {
-        const auto& data = dg.data();
-        if (data.empty()) return;
-        const auto cmd = dg.cmd();
-        const bool is_write = cmd == proto::Command::APWR || cmd == proto::Command::FPWR ||
-                              cmd == proto::Command::BWR || cmd == proto::Command::APRW ||
-                              cmd == proto::Command::FPRW || cmd == proto::Command::BRW ||
-                              cmd == proto::Command::ARMW || cmd == proto::Command::FRMW;
-        if (is_write && dg.ado() < 0x0904U &&
-            static_cast<uint64_t>(dg.ado()) + data.size() > 0x0900U) {
-            has_bwr_0900 = true;
-        }
-    });
-
     // PD RX callbacks are delayed until every datagram in the frame completed.
     for (auto& s : slaves_) s->esc.begin_frame();
 
@@ -520,7 +506,7 @@ bool TopologyGraph::process_frame(std::span<uint8_t> eth_frame) {
     uint64_t return_time_ns = root_arrival_ns + master_wire_delay_ns_;
     if (!slaves_.empty()) {
         const std::size_t max_hops = slaves_.size() * 4U + 4U;
-        const uint64_t roundtrip_ns = forward_frame(0U, 0U, *view, has_bwr_0900,
+        const uint64_t roundtrip_ns = forward_frame(0U, 0U, *view,
                                                    root_arrival_ns, max_hops);
         return_time_ns = root_arrival_ns + roundtrip_ns + master_wire_delay_ns_;
     }

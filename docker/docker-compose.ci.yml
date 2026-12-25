@@ -8,6 +8,12 @@ services:
     cap_add:
       - NET_ADMIN
       - NET_RAW
+      # The UID-owner Unix-socket tests deliberately chown to UID 1000 and
+      # seteuid there; these are test capabilities, not needed by SimuCAT
+      # itself.  No generic root capability set is restored.
+      - CHOWN
+      - FOWNER
+      - SETUID
     network_mode: none
     security_opt:
       - no-new-privileges:true
@@ -23,7 +29,7 @@ services:
       bash -lc "
         mkdir -p /tmp/src &&
         (cd /workspace && tar --exclude='./build' --exclude='./.git' -cf - .) |
-          tar -C /tmp/src -xf - &&
+          tar -C /tmp/src --no-same-owner -xf - &&
         cd /tmp/src &&
         cmake --preset linux-release &&
         cmake --build --preset linux-release -- -j4 &&

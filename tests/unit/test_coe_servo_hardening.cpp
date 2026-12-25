@@ -790,14 +790,23 @@ TEST_CASE("H1: touch probe edges latch positions, counters, status, and TxPDO") 
     CHECK_EQ(h.od.get_u16(0x60D8U, 0U), 1U);
     CHECK((h.od.get_u16(0x60B9U, 0U) & 0x0400U) != 0U);
 
-    // DI level injection derives the edge too (DI4 -> probe 1).
+    // DI level injection derives the edge too (manual: DI5 -> probe 1,
+    // DI4 -> probe 2).
     h.step_raw(0x000FU, at_pos, 0.001, 0x0009U);  // probe1 one-shot falling
-    CHECK(h.servo->set_digital_input_level(4U, true));  // rising not selected
+    CHECK(h.servo->set_digital_input_level(5U, true));  // rising not selected
     h.step_raw(0x000FU, at_pos, 0.001, 0x0009U);
     CHECK_EQ(h.od.get_u16(0x60D6U, 0U), 1U);
-    CHECK(h.servo->set_digital_input_level(4U, false));  // falling edge again
+    CHECK(h.servo->set_digital_input_level(5U, false));  // falling edge again
     h.step_raw(0x000FU, at_pos, 0.001, 0x0009U);
     CHECK_EQ(h.od.get_u16(0x60D6U, 0U), 2U);
+    // DI4 must drive probe 2's counters, not probe 1.
+    const uint16_t p1pos_before_di4 = h.od.get_u16(0x60D5U, 0U);
+    h.step_raw(0x000FU, at_pos, 0.001, 0U);  // re-arm probe2's one-shot
+    h.step_raw(0x000FU, at_pos, 0.001, 0x0050U);  // probe2 enable + rising
+    CHECK(h.servo->set_digital_input_level(4U, true));
+    h.step_raw(0x000FU, at_pos, 0.001, 0x0050U);
+    CHECK_EQ(h.od.get_u16(0x60D7U, 0U), 2U);
+    CHECK_EQ(h.od.get_u16(0x60D5U, 0U), p1pos_before_di4);
     CHECK(!h.servo->set_digital_input_level(3U, true));
 }
 
@@ -1015,6 +1024,8 @@ TEST_CASE("I: invalid 607D writes abort with 06090030, cycle time follows topolo
     REQUIRE(TopologyLoader::build_bus(loaded.config, loader_bus, err));
     CHECK_EQ(loader_bus.slave(0).od.get_u32(0x1C32U, 2U), 2'000'000U);
     CHECK_EQ(loader_bus.slave(0).od.get_u32(0x1C33U, 2U), 2'000'000U);
+    CHECK_EQ(loader_bus.slave(0).esc.dc_state().sync0_cycle_time_ns, 2'000'000U);
+    CHECK_EQ(loader_bus.slave(0).esc.read_u32(0x09A0U), 2'000'000U);
 }
 
 TEST_CASE("R3: 607D requires min < max (manual Er84.1 equals invalid)") {
@@ -1651,6 +1662,9 @@ TEST_CASE("L: manual-only CSP semantics: forced DO gate, DI4/5, 605C, feedback a
     // 6085=0 and 60C5/60C6=0 are forced to 1 after commit.
     {
         ServoRig h;
+        REQUIRE(h.od.find_entry(0x2004U, 0U) != nullptr);
+        CHECK_EQ(h.od.get_u8(0x2004U, 0U), 0x5AU);
+        REQUIRE(h.od.find_entry(0x2004U, 0x5AU) != nullptr);
         const std::array<uint8_t, 4> zero{};
         auto* qd = h.od.find_entry(0x6085U, 0U);
         REQUIRE(qd != nullptr && qd->on_write && qd->on_commit);

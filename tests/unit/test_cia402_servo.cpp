@@ -263,6 +263,18 @@ TEST_CASE("CiA 402 6502h CSP bit 7, 1C32/1C33 sync objects, 2013:6 C13.05, and 2
     CHECK(h.od.find_entry(0x2013U, 19U) != nullptr);
     CHECK_EQ(h.od.find_entry(0x203FU, 0U)->data.size(), 4U);
     CHECK_EQ(h.od.get_u32(0x203FU, 0U), 0U);
+    for (uint8_t i = 1U; i <= 19U; ++i) {
+        const auto* entry = h.od.find_entry(0x2013U, i);
+        REQUIRE(entry != nullptr);
+        const bool rw = i == 2U || i == 3U || i == 6U || i == 7U || i == 8U ||
+                        i == 9U || i == 17U || i == 18U;
+        CHECK(entry->access == (rw ? sim::OdAccess::RW : sim::OdAccess::RO));
+    }
+    CHECK_EQ(h.od.get_u16(0x2013U, 3U), 8U);
+    CHECK_EQ(h.od.get_u16(0x2013U, 7U), 3000U);
+    CHECK_EQ(h.od.get_u16(0x2013U, 8U), 5U);
+    CHECK_EQ(h.od.get_u16(0x2013U, 17U), 1U);
+    CHECK_EQ(h.od.get_u16(0x2013U, 18U), 5U);
 
     auto* c1305 = h.od.find_entry(0x2013U, 6U);
     REQUIRE(c1305 != nullptr && c1305->on_write);

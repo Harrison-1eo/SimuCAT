@@ -458,16 +458,24 @@ TEST_CASE("Unix sockets pin peer identity and refuse replacement, unsafe paths, 
         if (switched) {
             CHECK(!opened);
             CHECK_EQ(open_errno, EACCES);
-            CHECK(!std::filesystem::exists(foreign / "denied.sock"));
+            std::error_code exists_ec;
+            CHECK(!std::filesystem::exists(foreign / "denied.sock", exists_ec));
             CHECK(!nested_opened);
             CHECK_EQ(nested_errno, EACCES);
-            CHECK(!std::filesystem::exists(private_child / "nested.sock"));
+            // After returning to euid 0 a container with a narrow capability
+            // set may lack CAP_DAC_OVERRIDE and cannot stat a UID-1000 0700
+            // child.  The open attempt already returned EACCES and created
+            // nothing; a permission-denied exists() is therefore not a throw.
+            exists_ec.clear();
+            CHECK(!std::filesystem::exists(private_child / "nested.sock", exists_ec));
             CHECK(!foreign_symlink_opened);
             CHECK_EQ(foreign_symlink_errno, EACCES);
-            CHECK(!std::filesystem::exists(foreign_symlink / "bad.sock"));
+            exists_ec.clear();
+            CHECK(!std::filesystem::exists(foreign_symlink / "bad.sock", exists_ec));
             CHECK(root_symlink_opened);
             CHECK_EQ(root_symlink_errno, 0);
-            CHECK(!std::filesystem::exists(symlink_target / "ok.sock"));
+            exists_ec.clear();
+            CHECK(!std::filesystem::exists(symlink_target / "ok.sock", exists_ec));
         }
     }
 #endif

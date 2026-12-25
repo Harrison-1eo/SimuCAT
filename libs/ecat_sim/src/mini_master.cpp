@@ -32,6 +32,29 @@ bool sdo_response_has_target(std::span<const uint8_t> body, uint16_t index,
     return body.size() >= 6U && proto::read_u16_le(body.data() + 3U) == index &&
            body[5] == sub_index;
 }
+// RAII one-operation deadline.  Nested high-level calls (for example SDO
+// layout discovery inside sdo_upload) inherit the outer budget instead of
+// restarting it and multiplying recv_timeout_ms.
+class OperationDeadlineScope {
+public:
+    OperationDeadlineScope(std::optional<std::chrono::steady_clock::time_point>& slot,
+                           int timeout_ms)
+        : slot_(slot), installed_(!slot_.has_value()) {
+        if (installed_) {
+            slot_ = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::max(0, timeout_ms));
+        }
+    }
+    ~OperationDeadlineScope() {
+        if (installed_) slot_.reset();
+    }
+    OperationDeadlineScope(const OperationDeadlineScope&) = delete;
+    OperationDeadlineScope& operator=(const OperationDeadlineScope&) = delete;
+
+private:
+    std::optional<std::chrono::steady_clock::time_point>& slot_;
+    bool installed_;
+};
 }  // namespace
 
 MiniMaster::MiniMaster(ITransport& transport, int recv_timeout_ms)
@@ -44,38 +67,54 @@ std::optional<std::vector<uint8_t>> MiniMaster::transact_frame(const proto::Fram
     if (!transport_.send_frame(tx)) {
         return std::nullopt;
     }
+    const auto deadline = effective_deadline();
+    const bool bounded = recv_timeout_ms_ > 0;
     std::vector<uint8_t> rx(proto::kMaxEthFrameSize + 64U, 0U);
-    auto n = transport_.recv_frame(rx, recv_timeout_ms_);
-    if (!n.has_value()) {
-        return std::nullopt;
-    }
-    rx.resize(*n);
-    auto rx_view = proto::FrameView::parse(rx);
-    if (!rx_view || rx_view->datagram_count() != tx_view->datagram_count()) {
-        return std::nullopt;
-    }
-    // Correlate every reply datagram with the request: stale, reordered or
-    // unrelated EtherCAT frames must never be consumed as this transaction's
-    // register/PDO data.  APxx auto-increment legitimately changes ADP, so
-    // only ADP is exempt for those commands.
-    for (std::size_t i = 0; i < tx_view->datagram_count(); ++i) {
-        auto a = tx_view->datagram_at(i);
-        auto b = rx_view->datagram_at(i);
-        if (!a || !b) return std::nullopt;
-        if (a->raw_cmd() != b->raw_cmd() || a->idx() != b->idx() ||
-            a->ado() != b->ado() || a->data().size() != b->data().size()) {
-            return std::nullopt;
+    for (;;) {
+        rx.resize(proto::kMaxEthFrameSize + 64U);
+        int wait_ms = recv_timeout_ms_;
+        if (bounded) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (remaining <= 0) return std::nullopt;
+            wait_ms = static_cast<int>(std::min<int64_t>(remaining, recv_timeout_ms_));
+            if (wait_ms <= 0) wait_ms = 1;
         }
-        if (!proto::is_auto_increment_cmd(a->cmd()) &&
-            !proto::is_broadcast_cmd(a->cmd()) && a->adp() != b->adp()) {
-            return std::nullopt;
+        auto n = transport_.recv_frame(rx, wait_ms);
+        if (!n.has_value()) return std::nullopt;
+        rx.resize(*n);
+        auto rx_view = proto::FrameView::parse(rx);
+        bool matches = rx_view && rx_view->datagram_count() == tx_view->datagram_count();
+        // Correlate every reply datagram with the request: stale, reordered or
+        // unrelated EtherCAT frames must never be consumed as this transaction's
+        // register/PDO data.  APxx auto-increment legitimately changes ADP, so
+        // only ADP is exempt for those commands.
+        for (std::size_t i = 0; matches && i < tx_view->datagram_count(); ++i) {
+            auto a = tx_view->datagram_at(i);
+            auto b = rx_view->datagram_at(i);
+            if (!a || !b) { matches = false; break; }
+            if (a->raw_cmd() != b->raw_cmd() || a->idx() != b->idx() ||
+                a->ado() != b->ado() || a->data().size() != b->data().size()) {
+                matches = false;
+                break;
+            }
+            if (!proto::is_auto_increment_cmd(a->cmd()) &&
+                !proto::is_broadcast_cmd(a->cmd()) && a->adp() != b->adp()) {
+                matches = false;
+                break;
+            }
+            if (proto::is_logical_cmd(a->cmd()) &&
+                a->logical_addr() != b->logical_addr()) {
+                matches = false;
+                break;
+            }
         }
-        if (proto::is_logical_cmd(a->cmd()) &&
-            a->logical_addr() != b->logical_addr()) {
-            return std::nullopt;
-        }
+        if (matches) return rx;
+        // A wrong/duplicate reply is discarded and we keep waiting for the
+        // actual reply within the SAME transaction deadline.  Returning early
+        // used to leave the correct reply queued and desynchronise the stream.
+        if (!bounded) return std::nullopt;
     }
-    return rx;
 }
 
 std::optional<uint16_t> MiniMaster::brd(uint16_t ado, std::span<uint8_t> data) {
@@ -227,8 +266,7 @@ std::optional<uint32_t> MiniMaster::read_sii_u32(uint16_t station_addr, uint16_t
 
     // Poll until not busy (bit 15 == 0), bounded by one caller-level timeout
     // rather than multiplying recv_timeout_ms by 20 per SII word.
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(std::max(0, recv_timeout_ms_));
+    const auto deadline = effective_deadline();
     bool ready = false;
     for (int tries = 0; tries < 20; ++tries) {
         if (recv_timeout_ms_ > 0 && std::chrono::steady_clock::now() >= deadline) break;
@@ -251,6 +289,7 @@ std::optional<uint32_t> MiniMaster::read_sii_u32(uint16_t station_addr, uint16_t
 }
 
 std::optional<SiiIdentity> MiniMaster::read_sii_identity(uint16_t station_addr) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
     auto v = read_sii_u32(station_addr, 0x0008U);
     auto p = read_sii_u32(station_addr, 0x000AU);
     auto r = read_sii_u32(station_addr, 0x000CU);
@@ -338,8 +377,7 @@ std::optional<std::vector<uint8_t>> MiniMaster::recv_mailbox_resp(uint16_t stati
                                                                   uint16_t sm1_size) {
     // Poll SM1 Status register (0x080D) bit 3 (0x08 = Mailbox Full), bounded
     // by one overall timeout instead of 32 times the per-transaction timeout.
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(std::max(0, recv_timeout_ms_));
+    const auto deadline = effective_deadline();
     bool ready = false;
     for (int i = 0; i < 32; ++i) {
         if (recv_timeout_ms_ > 0 && std::chrono::steady_clock::now() >= deadline) break;
@@ -395,6 +433,7 @@ SdoResult MiniMaster::sdo_download(uint16_t station_addr,
                                    uint16_t sm0_size,
                                    uint16_t sm1_addr,
                                    uint16_t sm1_size) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
     SdoResult res;
     if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
         return res;
@@ -598,6 +637,7 @@ SdoOdListResult MiniMaster::sdo_info_od_list(uint16_t station_addr,
                                              uint16_t sm0_size,
                                              uint16_t sm1_addr,
                                              uint16_t sm1_size) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
     SdoOdListResult out;
     if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
         return out;
@@ -690,6 +730,7 @@ SdoObjectDesc MiniMaster::sdo_info_obj_desc(uint16_t station_addr,
                                             uint16_t sm0_size,
                                             uint16_t sm1_addr,
                                             uint16_t sm1_size) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
     SdoObjectDesc out;
     if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
         return out;
@@ -761,6 +802,7 @@ SdoEntryDesc MiniMaster::sdo_info_entry_desc(uint16_t station_addr,
                                              uint16_t sm0_size,
                                              uint16_t sm1_addr,
                                              uint16_t sm1_size) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
     SdoEntryDesc out;
     if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
         return out;

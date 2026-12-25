@@ -1449,7 +1449,13 @@ bool VethRawTransport::send_frame(std::span<const uint8_t> frame) {
            now - sent_frames_.front().when > std::chrono::seconds(2)) {
         sent_frames_.pop_front();
     }
-    if (sent_frames_.size() >= 4096U) sent_frames_.pop_front();
+    if (sent_frames_.size() >= 4096U) {
+        // TTL pruning above makes this temporary; do NOT evict a frame whose
+        // echo is still in flight, because that could make our own response
+        // look like a new master request (fail-open duplication).
+        set_last_error("veth outgoing frame tracking limit reached", ENOBUFS);
+        return false;
+    }
     sent_frames_.push_back(SentFrame{now, std::vector<uint8_t>(frame.begin(), frame.end())});
 
     ssize_t n = -1;

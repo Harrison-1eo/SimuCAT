@@ -222,13 +222,25 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "Missing value for --step\n");
                 return 2;
             }
+            const char* arg = argv[++i];
+            // Real-axis commands are strict signed decimal counts: no leading
+            // whitespace, plus sign, hex/octal prefix or trailing characters.
+            const char* digit = arg;
+            if (*digit == '-') ++digit;
+            if (*digit == '\0') {
+                fprintf(stderr, "Refusing --step outside [-10000, 10000] counts\n");
+                return 2;
+            }
+            for (const char* q = digit; *q != '\0'; ++q) {
+                if (*q < '0' || *q > '9') {
+                    fprintf(stderr, "Refusing --step outside [-10000, 10000] counts\n");
+                    return 2;
+                }
+            }
             char* end = NULL;
             errno = 0;
-            // Real-axis commands are decimal counts only.  Base 0 silently
-            // treats e.g. 020000 as 8192, which is a dangerous ambiguity for
-            // a motion command; reject it rather than reinterpret it.
-            long parsed = strtol(argv[++i], &end, 10);
-            if (errno != 0 || end == argv[i] || *end != '\0' || parsed < -10000 || parsed > 10000) {
+            long parsed = strtol(arg, &end, 10);
+            if (errno != 0 || end == arg || *end != '\0' || parsed < -10000 || parsed > 10000) {
                 fprintf(stderr, "Refusing --step outside [-10000, 10000] counts\n");
                 return 2;
             }

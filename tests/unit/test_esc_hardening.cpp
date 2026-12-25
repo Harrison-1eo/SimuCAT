@@ -1621,6 +1621,93 @@ TEST_CASE("DC special writes: 0900 FPWR latch, 0910 direct time, 0990/0984 mirro
     CHECK((node.esc.read_u8(0x0984U) & 0x01U) == 0U);
 }
 
+TEST_CASE("DC start-time rewrite, 0984 setter consistency, and per-slave 0900 latch") {
+    // Active 0x0990 rewrite into the past sets 0x2D and must not rewind the
+    // schedule or replay historical SYNC0 pulses.
+    {
+        sim::VirtualStepClock clock(0);
+        sim::TopologyGraph bus(clock);
+        bus.set_master_wire_delay_ns(0U);
+        auto& node = bus.add_slave("s", nullptr);
+        sim::LockstepTransport tr([&](std::span<uint8_t> f) { bus.process_frame(f); });
+        sim::MiniMaster master(tr);
+        REQUIRE(master.assign_station_addresses(1, 0x1001U));
+        std::array<uint8_t, 8> start{};
+        proto::write_u64_le(start.data(), 10'000'000ULL);
+        std::array<uint8_t, 4> cyc{};
+        proto::write_u32_le(cyc.data(), 1'000'000U);
+        const std::array<uint8_t, 1> act{0x03U};
+        REQUIRE(master.fpwr(0x1001U, 0x0990U, start).value_or(0) == 1U);
+        REQUIRE(master.fpwr(0x1001U, 0x09A0U, cyc).value_or(0) == 1U);
+        REQUIRE(master.fpwr(0x1001U, 0x0981U, act).value_or(0) == 1U);
+        clock.advance_ns(10'000'000ULL);
+        bus.step_now();
+        CHECK_EQ(node.esc.dc_state().sync0_count, 1U);
+        std::array<uint8_t, 8> past{};
+        proto::write_u64_le(past.data(), 5'000'000ULL);
+        auto bad = master.fpwr(0x1001U, 0x0990U, past);
+        REQUIRE(bad.has_value());
+        CHECK_EQ(*bad, 1U);
+        CHECK(node.esc.al_error());
+        CHECK_EQ(node.esc.al_status_code(), sim::al_status::kSync0StartTimeError);
+        CHECK_EQ(node.esc.dc_state().sync0_count, 1U);
+        CHECK_EQ(node.esc.dc_state().next_sync0_time_ns, 11'000'000ULL);
+    }
+
+    // Setting the cycle through the C++ setter after activation equals the
+    // 0x09A0 register path, including the first-SYNC0-pending bit.
+    {
+        sim::VirtualStepClock clock(0);
+        sim::TopologyGraph bus(clock);
+        auto& node = bus.add_slave("s", nullptr);
+        sim::LockstepTransport tr([&](std::span<uint8_t> f) { bus.process_frame(f); });
+        sim::MiniMaster master(tr);
+        REQUIRE(master.assign_station_addresses(1, 0x1001U));
+        std::array<uint8_t, 8> start{};
+        proto::write_u64_le(start.data(), 10'000'000ULL);
+        REQUIRE(master.fpwr(0x1001U, 0x0990U, start).value_or(0) == 1U);
+        const std::array<uint8_t, 1> act{0x03U};
+        REQUIRE(master.fpwr(0x1001U, 0x0981U, act).value_or(0) == 1U);
+        CHECK(!node.esc.dc_state().sync0_active());
+        CHECK(node.esc.set_dc_sync0_cycle_time_ns(1'000'000U));
+        CHECK(node.esc.dc_state().sync0_active());
+        CHECK_EQ(node.esc.dc_state().sync0_count, 0U);
+        CHECK((node.esc.read_u8(0x0984U) & 0x01U) != 0U);
+    }
+
+    // An addressed FPWR 0x0900 latches only that slave; WKC=0 hits nobody.
+    {
+        sim::VirtualStepClock clock(1'000'000ULL);
+        sim::TopologyGraph bus(clock);
+        bus.set_master_wire_delay_ns(0U);
+        auto& a = bus.add_slave("a", nullptr);
+        auto& b = bus.add_slave("b", nullptr);
+        bus.connect(0, 1, 1, 0, 0U);
+        sim::LockstepTransport tr([&](std::span<uint8_t> f) { bus.process_frame(f); });
+        sim::MiniMaster master(tr);
+        REQUIRE(master.assign_station_addresses(2, 0x1001U));
+        std::array<uint8_t, 4> latch{};
+        CHECK(master.bwr(0x0900U, latch).has_value());
+        const auto a_epu = a.esc.dc_state().rx_time_epu;
+        const auto b_epu = b.esc.dc_state().rx_time_epu;
+        CHECK(a_epu != 0U);
+        CHECK(b_epu != 0U);
+        clock.advance_ns(2'000'000ULL);
+        auto one = master.fpwr(0x1002U, 0x0900U, latch);
+        REQUIRE(one.has_value());
+        CHECK_EQ(*one, 1U);
+        CHECK_EQ(a.esc.dc_state().rx_time_epu, a_epu);
+        CHECK(b.esc.dc_state().rx_time_epu > b_epu);
+        const auto a_after = a.esc.dc_state().rx_time_epu;
+        const auto b_after = b.esc.dc_state().rx_time_epu;
+        auto miss = master.fpwr(0x9999U, 0x0900U, latch);
+        REQUIRE(miss.has_value());
+        CHECK_EQ(*miss, 0U);
+        CHECK_EQ(a.esc.dc_state().rx_time_epu, a_after);
+        CHECK_EQ(b.esc.dc_state().rx_time_epu, b_after);
+    }
+}
+
 int main() {
     return simucat::test::run_all_tests("test_esc_hardening");
 }

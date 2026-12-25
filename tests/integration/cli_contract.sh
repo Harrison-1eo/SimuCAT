@@ -105,6 +105,14 @@ expect_status 1 "$BIN" demo-lexium3 --topology "$ROOT/devices/topologies/lexium1
     --pcap "$TMP/link.pcap" --force --cycles 50
 [ "$(cat "$TMP/target")" = "TARGET-KEEP" ] || fail "symlink target changed"
 
+# The shortest legal cycle (125 us) must complete the same three-axis demo.
+# The trajectory time/lead-in is scaled so brake release and acceleration fit.
+sed -e "s#esi: \"../esi/lexium18me_reference.xml\"#esi: \"$ROOT/devices/esi/lexium18me_reference.xml\"#g" \
+    -e 's/cycle_time_us: 1000/cycle_time_us: 125/' \
+    "$ROOT/devices/topologies/lexium18me_3axis_csp.yaml" >"$TMP/cycle125.yaml"
+expect_status 0 "$BIN" demo-lexium3 --topology "$TMP/cycle125.yaml" --cycles 50
+grep -q '0.125 ms' "$TMP/stdout" || fail "125 us demo did not report its cycle time"
+
 # A topology with relaxed safety limits must not make the reference demo pass.
 sed -e "s#esi: \"../esi/lexium18me_reference.xml\"#esi: \"$ROOT/devices/esi/lexium18me_reference.xml\"#g" \
     -e 's/max_velocity_cps: 104857600/max_velocity_cps: 1/g' \
@@ -162,6 +170,12 @@ cp "$ROOT/devices/topologies/lexium18me_3axis_csp.yaml" "$TMP/self-topology.yaml
 expect_status 2 "$BIN" demo-lexium3 --topology "$TMP/self-topology.yaml" \
     --pcap "$TMP/self-topology.yaml" --force --cycles 50
 grep -q '^name:' "$TMP/self-topology.yaml" || fail "pcap output destroyed topology input"
+cp "$ROOT/devices/esi/lexium18me_reference.xml" "$TMP/victim-esi.xml"
+sed -e "s#esi: \"../esi/lexium18me_reference.xml\"#esi: \"$TMP/victim-esi.xml\"#g" \
+    "$ROOT/devices/topologies/lexium18me_3axis_csp.yaml" >"$TMP/esi-conflict.yaml"
+expect_status 1 "$BIN" demo-lexium3 --topology "$TMP/esi-conflict.yaml" \
+    --pcap "$TMP/victim-esi.xml" --force --cycles 50
+grep -q '<EtherCATInfo' "$TMP/victim-esi.xml" || fail "pcap output destroyed referenced ESI"
 
 # A 255-byte final basename must work; the atomic temp name stays short.
 LONGDIR="$TMP/longnames"

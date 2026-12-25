@@ -150,6 +150,12 @@ void Cia402ServoDevice::on_init(DeviceContext& ctx) {
     if (ctx.od && !ctx.tx_pdo.empty()) {
         ctx.od->pack_tx_pdo(ctx.tx_pdo);
     }
+    // TopologyLoader calls set_cycle_time_us before add_slave() attaches the
+    // EscCore, so replay the configured cycle now that esc_ is bound.  This
+    // keeps the 1C32/1C33 image and the actual DC 0x09A0 timebase coherent.
+    if (esc_ != nullptr) {
+        (void)esc_->set_dc_sync0_cycle_time_ns(cycle_time_us_ * 1000U);
+    }
 }
 
 bool Cia402ServoDevice::set_cycle_time_us(uint32_t cycle_time_us) {
@@ -336,8 +342,20 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
     od.ensure_object(0x2013U, "Communication sync parameters", 9U, coe_type::kUint16);
     for (uint8_t i = 1U; i <= 19U; ++i) {
         if (od.find_entry(0x2013U, i) == nullptr) {
-            const OdAccess access = (i == 17U || i == 18U) ? OdAccess::RW : OdAccess::RO;
-            od.add_u16(0x2013U, i, "SubIndex " + std::to_string(i), 0U, access);
+            // Official DT2013 gives 2/3/6/7/8/9/17/18 write access and the
+            // following non-zero defaults.  The reference fixture omitted
+            // these slots; its placeholders must preserve the real metadata.
+            const bool rw = i == 2U || i == 3U || i == 6U || i == 7U || i == 8U ||
+                            i == 9U || i == 17U || i == 18U;
+            uint16_t def = 0U;
+            if (i == 3U) def = 8U;
+            else if (i == 6U) def = 1U;
+            else if (i == 7U) def = 3000U;
+            else if (i == 8U) def = 5U;
+            else if (i == 17U) def = 1U;
+            else if (i == 18U) def = 5U;
+            od.add_u16(0x2013U, i, "SubIndex " + std::to_string(i), def,
+                       rw ? OdAccess::RW : OdAccess::RO);
         }
     }
     od.add_u8(0x2013U, 0U, "Number of Entries", 19U, OdAccess::RO);
@@ -383,7 +401,10 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
         e->on_write = [](std::span<const uint8_t> data) -> uint32_t {
             if (data.size() != 2U) return sdo_abort::kDataTypeLengthMismatch;
             const auto code = static_cast<int16_t>(proto::read_u16_le(data.data()));
-            return (code >= -4 && code <= 1) ? 0U : sdo_abort::kValueRangeExceeded;
+            // -2 and +1 require unmodelled 6084h/609Ah ramps; fail closed
+            // instead of silently applying the 6085h quick-stop ramp.
+            const bool supported = code == -4 || code == -3 || code == -1 || code == 0;
+            return supported ? 0U : sdo_abort::kValueRangeExceeded;
         };
     }
     od.add_i8(0x6061U, 0U, "Modes of Operation Display", 8, OdAccess::RO, false, true);
@@ -515,6 +536,17 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
     // BRU5135401_04 p.102: forced EtherCAT DO output requires C04.59
     // (2004.5Ah) == 2 before the 60FE:1/60FE:2 sequence.  This object is a
     // manual-only extension (not present in the V001 ESI), kept explicitly.
+    // Add the manual-only C04.59 gate as a proper subindex of 2004h.  The
+    // reference ESI has no 2004 object; official ESI 2004 has sub0=54.  Make
+    // sub0/maxSubIndex reflect the newly introduced 5Ah entry in both paths.
+    if (od.find_object(0x2004U) == nullptr) {
+        od.ensure_object(0x2004U, "C04.59 manual extension", 9U, coe_type::kUint16);
+    }
+    if (auto* sub0 = od.find_entry(0x2004U, 0U); sub0 == nullptr) {
+        od.add_u8(0x2004U, 0U, "Number of Entries", 0x5AU, OdAccess::RO);
+    } else if (!sub0->data.empty()) {
+        sub0->data[0] = 0x5AU;
+    }
     od.add_u16(0x2004U, 0x5AU, "C04.59 EtherCAT forced DO enable", 0U, OdAccess::RW);
 
     od.ensure_object(0x60FEU, "Digital outputs", 9U, coe_type::kUint32);
@@ -793,9 +825,7 @@ void Cia402ServoDevice::update_pds_state_machine(uint16_t cw, double dt_sec) {
                 // stops (6084/609A are not modeled, so 6085's ramp is used as
                 // the conservative approximation); -3/-1/0 are immediate/free
                 // stops in this kinematic model.
-                const bool ramp_stop = disable_operation_option_ == -4 ||
-                                       disable_operation_option_ == -2 ||
-                                       disable_operation_option_ == 1;
+                const bool ramp_stop = disable_operation_option_ == -4;
                 if (ramp_stop) {
                     update_deceleration(cfg_.quick_stop_decel_cps2, dt_sec);
                     if (std::abs(vel_cps_) > 1e-3) break;
@@ -1038,7 +1068,9 @@ void Cia402ServoDevice::on_cycle_step(double dt_sec, DeviceContext& ctx) {
     const int16_t disable_option_od = ctx.od->get_i16(0x605CU, 0U);
     const int16_t fault_option_od = ctx.od->get_i16(0x605EU, 0U);
     const bool invalid_quick_option = !allowed_quick_stop_option(quick_option_od);
-    const bool invalid_disable_option = disable_option_od < -4 || disable_option_od > 1;
+    const bool invalid_disable_option =
+        !(disable_option_od == -4 || disable_option_od == -3 ||
+          disable_option_od == -1 || disable_option_od == 0);
     const bool invalid_fault_option = !allowed_fault_reaction_option(fault_option_od);
     const bool invalid_options =
         invalid_quick_option || invalid_disable_option || invalid_fault_option;
@@ -1187,8 +1219,11 @@ void Cia402ServoDevice::on_cycle_step(double dt_sec, DeviceContext& ctx) {
     // Manual 60FD: DI1..DI5 are bits 16..20; DI4/DI5 are the two touch-probe
     // inputs.  Expose their injected levels in the TxPDO status (previous code
     // stored them internally but never wrote them to 60FD).
-    if ((touch_probe_input_levels_ & 0x01U) != 0U) din |= (1U << 19U);
-    if ((touch_probe_input_levels_ & 0x02U) != 0U) din |= (1U << 20U);
+    // Manual BRU5135401_04: DI4 is TouchProbe2 and DI5 is TouchProbe1.
+    // touch_probe_input_levels_ bit0=probe1 bit1=probe2; 60FD bit19=DI4,
+    // bit20=DI5.
+    if ((touch_probe_input_levels_ & 0x02U) != 0U) din |= (1U << 19U);
+    if ((touch_probe_input_levels_ & 0x01U) != 0U) din |= (1U << 20U);
     digital_inputs_ = din;
     warning_code_ = 0U;
     manufacturer_warning_code_ = 0U;
@@ -1370,11 +1405,11 @@ void Cia402ServoDevice::set_touch_probe_input(uint8_t probe_number, bool active_
 
 bool Cia402ServoDevice::set_digital_input_level(uint8_t di_number, bool active_level) {
     if (di_number == 4U) {
-        set_touch_probe_input(1U, active_level);
+        set_touch_probe_input(2U, active_level);  // manual: DI4 = TouchProbe2
         return true;
     }
     if (di_number == 5U) {
-        set_touch_probe_input(2U, active_level);
+        set_touch_probe_input(1U, active_level);  // manual: DI5 = TouchProbe1
         return true;
     }
     return false;

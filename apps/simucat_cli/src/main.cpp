@@ -311,6 +311,19 @@ bool same_existing_file(const std::string& a, const std::string& b) {
            std::filesystem::equivalent(a, b, ec) && !ec;
 }
 
+bool pcap_collides_with_topology_inputs(const std::string& topo_path,
+                                        const simucat::sim::TopologyConfig& config,
+                                        const std::string& pcap_path) {
+    if (pcap_path.empty()) return false;
+    if (same_existing_file(topo_path, pcap_path)) return true;
+    for (const auto& slave : config.slaves) {
+        if (!slave.esi_path.empty() && same_existing_file(slave.esi_path, pcap_path)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool is_ipv4_loopback(const in_addr& address) {
     return (ntohl(address.s_addr) & 0xFF000000U) == 0x7F000000U;
 }
@@ -603,6 +616,10 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
         std::cerr << "Failed to parse topology: " << safe_for_terminal(loaded.error) << "\n";
         return 1;
     }
+    if (pcap_collides_with_topology_inputs(topo_path, loaded.config, pcap_path)) {
+        std::cerr << "--pcap must not resolve to the topology or any referenced ESI input\n";
+        return 1;
+    }
 
     // A deterministic virtual clock still needs a Unix-epoch starting point so
     // demo captures have realistic libpcap timestamps rather than 1970.
@@ -765,8 +782,38 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
         return proto::read_i32_le(axis_input(axis) + 10); // 1B01h maps 60F4h at byte 10
     };
 
-    const int total_cycles = motion_cycles + 60;  // 60 lead-in cycles + requested motion cycles
+    // The lead-in must cover the 50 ms Z-axis brake-release window.  At 1 ms
+    // that is 60 cycles as before; at 125 us it must be 480 cycles.  Do not
+    // keep a fixed 60-cycle lead-in when the cycle time is shorter.
+    const uint64_t lead_cycles =
+        std::max<uint64_t>(60ULL, (60'000'000ULL + cycle_ns - 1ULL) / cycle_ns);
+    const int total_cycles = motion_cycles + static_cast<int>(lead_cycles);
     std::array<int32_t, 3> cmd_pos = {0, 0, 0};
+    // The trajectory is a fixed velocity profile, not a fixed number of counts
+    // per loop.  Accumulate velocity*time so legal 125 us and 250 us cycle
+    // settings produce the same physical speed as 1 ms.  Short total motion
+    // windows cannot reach the 1 ms profile's 60 Mcounts/s within the model's
+    // acceleration limit, so scale the speed down to preserve tracking headroom.
+    const double motion_seconds =
+        static_cast<double>(motion_cycles) * static_cast<double>(cycle_ns) * 1e-9;
+    double accel_limit = static_cast<double>(std::numeric_limits<double>::max());
+    for (const auto& slave : loaded.config.slaves) {
+        accel_limit = std::min(accel_limit, slave.servo_cfg.max_acceleration_cps2);
+    }
+    double speed_scale = 1.0;
+    // Keep the documented 1 ms reference trajectory fixed: relaxation of a
+    // user-supplied velocity/acceleration limit must still fail acceptance.
+    // Only sub-ms legal cycles get a lower speed so the same 50-cycle run has
+    // enough acceleration time to track within the fixed tolerance.
+    if (cycle_ns < 1'000'000U && motion_seconds > 0.0 &&
+        std::isfinite(accel_limit) && accel_limit > 0.0 && accel_limit < 1e100) {
+        const double tracking_limit =
+            0.8 * std::sqrt(2.0 * accel_limit * static_cast<double>(kDemoTrackingToleranceCounts));
+        const double time_limit = 0.5 * accel_limit * motion_seconds;
+        speed_scale = std::min({1.0, tracking_limit / 60'000'000.0,
+                                time_limit / 60'000'000.0});
+    }
+    std::array<double, 3> trajectory_accum{0.0, 0.0, 0.0};
 
     for (int cyc = 0; cyc < total_cycles; ++cyc) {
         if (g_stop_requested.load(std::memory_order_acquire)) {
@@ -778,14 +825,18 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
         else if (cyc == 1) cw = 0x0007U;  // Switch On
         else cw = 0x000FU;                // Enable Operation
 
-        // After brake release window (cyc >= 55), move 3 axes at distinct 23-bit encoder velocities
-        if (cyc >= 60) {
+        // After the brake release window, move 3 axes at distinct 23-bit encoder velocities
+        if (static_cast<uint64_t>(cyc) >= lead_cycles) {
             // Stay comfortably inside the hardware-legal 60C5h acceleration
             // range (UINT32_MAX counts/s^2) so the reference trajectory is
             // followed without relying on an out-of-range YAML value.
-            cmd_pos[0] += 60000;   // Axis X: ~7.15 rev/s
-            cmd_pos[1] += 30000;   // Axis Y: ~3.58 rev/s
-            cmd_pos[2] -= 15000;   // Axis Z: ~-1.79 rev/s
+            // At 1 ms these are 60000/30000/-15000 counts per cycle.
+            trajectory_accum[0] += 60'000'000.0 * speed_scale * static_cast<double>(cycle_ns);
+            trajectory_accum[1] += 30'000'000.0 * speed_scale * static_cast<double>(cycle_ns);
+            trajectory_accum[2] -= 15'000'000.0 * speed_scale * static_cast<double>(cycle_ns);
+            for (std::size_t a = 0; a < 3U; ++a) {
+                cmd_pos[a] = static_cast<int32_t>(trajectory_accum[a] / 1'000'000'000.0);
+            }
         }
 
         for (std::size_t a = 0; a < 3U; ++a) {
@@ -1016,6 +1067,10 @@ int cmd_run(const std::string& topo_path,
     auto loaded = sim::TopologyLoader::parse_file(topo_path);
     if (!loaded.ok) {
         std::cerr << "Failed to parse topology: " << safe_for_terminal(loaded.error) << "\n";
+        return 1;
+    }
+    if (pcap_collides_with_topology_inputs(topo_path, loaded.config, pcap_path)) {
+        std::cerr << "--pcap must not resolve to the topology or any referenced ESI input\n";
         return 1;
     }
 

@@ -77,7 +77,9 @@ install(FILES README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR})
 # Keep source-relative documentation links and probe evidence together in one
 # installed docs tree (do not install a second copy at the doc root).
-install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
+install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs
+        PATTERN "real-probe-*-2026-12-23.log" EXCLUDE
+        PATTERN "real-probe-hold20.log" EXCLUDE)
 install(EXPORT SimuCATTargets
         FILE SimuCATTargets.cmake
         NAMESPACE simucat::

@@ -157,6 +157,13 @@ public:
     // as a 0x09A0 register write.  Used to keep the CiA 402 1C32h/1C33h
     // cycle-time view and the actual DC scheduler coherent.
     bool set_dc_sync0_cycle_time_ns(uint32_t cycle_time_ns);
+    // Consumed by TopologyGraph after a frame: true only for an addressed,
+    // accepted write that latched this slave's DC port timestamps.
+    [[nodiscard]] bool consume_dc_latch_request() noexcept {
+        const bool requested = dc_latch_requested_;
+        dc_latch_requested_ = false;
+        return requested;
+    }
 
     // Optional simulated local clock drift in ppm (e.g. +20 ppm to test FRMW
     // drift compensation).  Changing drift at runtime re-anchors the clock so
@@ -329,6 +336,7 @@ private:
         double ppm = 0.0;
     };
     DcState dc_;
+    bool dc_latch_requested_ = false;
     std::deque<uint64_t> pending_sync1_pulses_;
     std::vector<ClockSegment> clock_segments_;
     double clock_drift_ppm_ = 0.0;

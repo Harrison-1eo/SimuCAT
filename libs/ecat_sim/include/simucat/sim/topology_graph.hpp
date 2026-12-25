@@ -137,7 +137,6 @@ private:
     [[nodiscard]] uint64_t forward_frame(std::size_t slave_idx,
                                          uint8_t in_port,
                                          proto::FrameView& view,
-                                         bool has_bwr_0900,
                                          uint64_t root_arrival_ns,
                                          std::size_t hops_remaining);
 

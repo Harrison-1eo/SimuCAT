@@ -191,6 +191,10 @@ TEST_CASE("Full Phase 1 E2E: 3-Axis Lexium 18ME YAML topology, DC SYNC0, CSP mot
     }
 
     // 4. Verify entering OP with active DC but an invalid zero SYNC0 cycle is rejected.
+    // The loader now applies its 1 ms cycle to the ESC at on_init, so clear it
+    // explicitly to exercise the OP DC-cycle validation.
+    std::array<uint8_t, 4> zero_cycle{};
+    CHECK_EQ(*master.fpwr(addrs[0], 0x09A0U, zero_cycle), 1U);
     CHECK(master.request_al_state(addrs[0], sim::AlState::SafeOp));
     CHECK(!master.request_al_state(addrs[0], sim::AlState::Op));
     CHECK_EQ(*master.read_al_status_code(addrs[0]), sim::al_status::kDcInvalidSyncCycleTime);
