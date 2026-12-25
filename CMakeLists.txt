@@ -73,7 +73,8 @@ install(DIRECTORY libs/ecat_sii/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 install(DIRECTORY libs/ecat_sim/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY devices/ DESTINATION ${CMAKE_INSTALL_DATADIR}/simucat/devices)
 install(FILES README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md
-        PHASE1_AUDIT_REPORT.md simucat_design_manual.md
+        PHASE1_AUDIT_REPORT.md PHASE1_REVIEW_2026-12-25.md
+        PHASE1_RELEASE_REPORT_2026-12-25.md simucat_design_manual.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR})
 # Keep source-relative documentation links and probe evidence together in one
 # installed docs tree (do not install a second copy at the doc root).

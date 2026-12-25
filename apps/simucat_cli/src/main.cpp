@@ -883,10 +883,12 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
         const bool sync_ok = bus.slave(a).esc.dc_state().sync0_count >= static_cast<uint64_t>(total_cycles);
         const bool telemetry_consistent =
             servo != nullptr && servo->actual_position() == pos && servo->following_error() == ferr;
+        const int64_t moved = static_cast<int64_t>(pos) -
+                              static_cast<int64_t>(loaded.config.slaves[a].servo_cfg.initial_position);
         const bool healthy = ((sw & 0x006FU) == 0x0027U) &&
                              ((sw & 0x1400U) == 0x1400U) &&
                              err_code == 0U && brake_released && sync_ok &&
-                             telemetry_consistent &&
+                             telemetry_consistent && moved != 0 &&
                              delta >= -kDemoTrackingToleranceCounts &&
                              delta <= kDemoTrackingToleranceCounts &&
                              abs_ferr <= kDemoTrackingToleranceCounts;

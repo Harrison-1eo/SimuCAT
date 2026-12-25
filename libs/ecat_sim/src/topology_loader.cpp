@@ -388,6 +388,11 @@ void validate_slave(const TopologySlaveSpec& sp, const std::string& where) {
     if (cfg.gear_motor_revs == 0U || cfg.gear_shaft_revs == 0U) {
         throw std::invalid_argument(where + ": gear ratio components must be non-zero");
     }
+    if (!std::isfinite(cfg.brake_release_ms) || cfg.brake_release_ms < 0.0 ||
+        !std::isfinite(cfg.brake_engage_ms) || cfg.brake_engage_ms < 0.0 ||
+        cfg.brake_release_ms > 3'600'000.0 || cfg.brake_engage_ms > 3'600'000.0) {
+        throw std::invalid_argument(where + ": brake delays must be finite and in 0..3600000 ms");
+    }
     if (cfg.enable_soft_limits && cfg.soft_limit_min >= cfg.soft_limit_max) {
         throw std::invalid_argument(where + ": soft_limit_min must be less than soft_limit_max");
     }

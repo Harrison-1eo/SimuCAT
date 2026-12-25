@@ -100,6 +100,22 @@ After the run, the probe read back and verified `C13.05=1`, `1C32:1=2` and
 values, and enumerated all three slaves as PREOP `LXM18ME_EtherCAT`; the board
 was left in its original service state.
 
+## Latest-source no-enable recheck (2026-12-25, after round-two fixes)
+
+`soem_lexium3_probe.c` from commit `5a55a0b` was compiled on the board against
+the existing SOEM tree.  IgH was stopped, `eth2` was brought up, and the probe
+was run in its default no-enable/discovery mode (exit 0):
+
+- three LXM18ME devices: vendor `0x00000BC6`, product `0x00096041`, revision
+  `0x00000001`, supported modes `0x000003AD` (CSP bit7 set on all three);
+- sync-mode reads: `1C32:1 = 2`, `1C33:1 = 4`, `C13.05 (2013:6) = 1` on all
+  three drives;
+- the probe reported "no axis enable or process-data writes; PREOP setup only".
+
+IgH was restarted and, after its normal scan, again enumerated three PREOP
+`LXM18ME_EtherCAT` slaves.  This recheck did not re-run the enabling hold/step
+sequences; their evidence is above from the same-day successful runs.
+
 ## Process timing lesson from the verification
 
 An SDO read or blocking print between cyclic frames can miss the next SYNC0

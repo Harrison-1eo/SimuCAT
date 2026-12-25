@@ -112,6 +112,11 @@ sed -e "s#esi: \"../esi/lexium18me_reference.xml\"#esi: \"$ROOT/devices/esi/lexi
     "$ROOT/devices/topologies/lexium18me_3axis_csp.yaml" >"$TMP/cycle125.yaml"
 expect_status 0 "$BIN" demo-lexium3 --topology "$TMP/cycle125.yaml" --cycles 50
 grep -q '0.125 ms' "$TMP/stdout" || fail "125 us demo did not report its cycle time"
+# The slower sub-ms reference must still fail when the drive is not allowed
+# to move: a within-tolerance but zero-displacement result is not healthy.
+sed -e 's/max_velocity_cps: 104857600/max_velocity_cps: 1/g' \
+    "$TMP/cycle125.yaml" >"$TMP/cycle125-lowvel.yaml"
+expect_status 1 "$BIN" demo-lexium3 --topology "$TMP/cycle125-lowvel.yaml" --cycles 50
 
 # A topology with relaxed safety limits must not make the reference demo pass.
 sed -e "s#esi: \"../esi/lexium18me_reference.xml\"#esi: \"$ROOT/devices/esi/lexium18me_reference.xml\"#g" \

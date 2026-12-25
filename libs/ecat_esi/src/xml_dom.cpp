@@ -204,6 +204,7 @@ public:
 private:
     static constexpr int kMaxXmlDepth = 256;
     static constexpr std::size_t kMaxXmlNodes = 200000U;
+    static constexpr std::size_t kMaxXmlAttributes = 200000U;
     [[nodiscard]] bool eof() const noexcept { return pos_ >= src_.size(); }
     [[nodiscard]] char peek(std::size_t offset = 0) const noexcept {
         return (pos_ + offset < src_.size()) ? src_[pos_ + offset] : '\0';
@@ -470,6 +471,10 @@ private:
                 error = "Maximum XML attribute count per element exceeded";
                 return false;
             }
+            if (++attribute_count_ > kMaxXmlAttributes) {
+                error = "Maximum XML attribute count exceeded";
+                return false;
+            }
             skip_ws();
             if (peek() != '=') {
                 error = "Expected '=' after attribute '" + attr_name + "' in <" + node.name + ">";
@@ -588,6 +593,7 @@ private:
     std::string_view src_;
     std::size_t pos_ = 0;
     std::size_t node_count_ = 0;
+    std::size_t attribute_count_ = 0;
     bool seen_doctype_ = false;
     std::vector<std::pair<std::string, std::string>> namespaces_;
 };

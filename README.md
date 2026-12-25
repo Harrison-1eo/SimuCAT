@@ -178,6 +178,12 @@ here.
 - Phase 1 supports only mode 8 (CSP), the Lexium 18ME-style servo model and the
   stop-option subset above; PP/PV/PT/HM/CSV/CST and topology features listed
   as Phase 2 remain roadmap items.
+- The SII parser validates the Phase 1 Lexium 18ME profile: standard
+  0x1600..0x17FF RxPDO / 0x1A00..0x1BFF TxPDO indices, enabled process SMs in
+  0x1000..0x5000, and a non-zero SM default size.  Generic EtherCAT devices
+  with fixed I/O below 0x1000, zero-length SMs whose capacity is inferred only
+  from PDOs, or vendor-range PDO indices are out of Phase 1 scope and are
+  rejected rather than mis-applied to this ESC model.
 
 ## Prerequisites
 

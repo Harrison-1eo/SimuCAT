@@ -1,5 +1,7 @@
 # SimuCAT Phase 1 复审报告（2026-12-25）
 
+> **状态更新：** 本文件是基线 `97b48dc` 的首轮原始发现与证据，保留原行号不再改写。6 项 P1 和绝大多数 P2 已在 `5278943`、`1a175d0`、`5a55a0b` 及后续提交中修复并加回归；当前发布结论、验证证据和已声明限制见 `PHASE1_RELEASE_REPORT_2026-12-25.md`。请勿把本文件的历史“当前不可发布”结论当作最终树状态。
+
 - 审查基线：`phase1-hardening` 分支，HEAD `97b48dc`（审查时相对 `origin/phase1-hardening` ahead 1）
 - 范围：README 所声明的 Phase 1（3 轴 Lexium 18ME CSP + DC SYNC0、软 ESC、CoE/SDO、ESI/SII、传输、CLI、构建/CI/打包）
 - 方法：逐模块源码审查 + 独立子审查 + 从当前 HEAD 重新构建 + 单测/ASan/L3/真实 SOEM/安装/独立探针。审查未修改任何源码；本报告是唯一新增文件。
