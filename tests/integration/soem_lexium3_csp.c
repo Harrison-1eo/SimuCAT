@@ -198,9 +198,13 @@ int main(int argc, char* argv[]) {
                     }
                     int64_t diff = (int64_t)tx->position_actual - (int64_t)target[s - 1];
                     if (diff < 0) diff = -diff;
-                    if (diff > 500000) {
-                        fprintf(stderr, "\n[SOEM-Lexium3] Axis %d tracking error too large: pos=%d target=%d\n",
-                                s - 1, tx->position_actual, target[s - 1]);
+                    printf(" Target=%d Diff=%lld", target[s - 1], (long long)diff);
+                    // 100,000 counts is under 1.5 of the 83,886-count per-cycle
+                    // increments; the observed steady-state lag is ~12k.  Do
+                    // not allow a near-3% early-stop to pass as acceptance.
+                    if (diff > 100000) {
+                        fprintf(stderr, "\n[SOEM-Lexium3] Axis %d tracking error too large: pos=%d target=%d diff=%lld\n",
+                                s - 1, tx->position_actual, target[s - 1], (long long)diff);
                         failed = 1;
                     }
                 }

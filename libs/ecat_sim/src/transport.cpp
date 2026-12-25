@@ -1133,6 +1133,15 @@ std::optional<std::size_t> UdpTransport::recv_frame(std::span<uint8_t> buffer, i
     }
 
     const std::size_t total = *peeked + (strip_eth_header_ ? proto::kEthHeaderSize : 0U);
+    if (total > proto::kMaxEthFrameSize) {
+        // Not even a legal maximum Ethernet frame: drop and consume it for a
+        // pinned peer too.  Keeping it for a larger retry would permanently
+        // wedge MiniMaster's fixed ~1.5 KiB receive buffer behind a valid peer.
+        sockaddr_in ignored{};
+        (void)recv_udp_checked(scratch.data(), scratch.size(), ignored, 0);
+        clear_last_error();
+        return std::nullopt;
+    }
     if (total > buffer.size()) {
         set_last_error(strip_eth_header_
                            ? "UDP receive buffer is too small for Ethernet header and payload"
@@ -1442,8 +1451,9 @@ bool VethRawTransport::send_frame(std::span<const uint8_t> frame) {
     std::lock_guard<std::mutex> lock(sent_mutex_);
     // Record before sendto while holding the same mutex the receive path
     // uses, so an immediate PACKET_OUTGOING echo cannot escape suppression.
-    // Expire old entries and evict the oldest on overflow: a burst or a
-    // paused receiver must not permanently strand the transport in ENOBUFS.
+    // Expire old entries after 2 s; if the queue is still full, fail closed
+    // for this send.  The TTL makes ENOBUFS temporary after a burst or paused
+    // receiver without forgetting an in-flight echo.
     const auto now = std::chrono::steady_clock::now();
     while (!sent_frames_.empty() &&
            now - sent_frames_.front().when > std::chrono::seconds(2)) {

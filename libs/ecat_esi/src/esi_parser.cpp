@@ -1,9 +1,13 @@
 #include "simucat/esi/esi_model.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -11,6 +15,8 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "simucat/esi/xml_dom.hpp"
 
@@ -1394,34 +1400,46 @@ EsiParseResult parse_esi_string(std::string_view xml) {
 }
 
 EsiParseResult parse_esi_file(const std::string& filepath) {
-    std::error_code regular_error;
-    if (!std::filesystem::is_regular_file(filepath, regular_error)) {
-        EsiParseResult res;
-        res.error = "ESI path is not a regular file: " + filepath;
-        return res;
-    }
-    std::ifstream ifs(filepath);
-    if (!ifs.is_open()) {
-        EsiParseResult res;
+    EsiParseResult res;
+    // Open the file once and validate that inode (not the pathname) so the
+    // is_regular_file -> ifstream shape cannot be raced with a FIFO or a file
+    // that grows past the reader's 8 MiB budget.
+    const int fd = ::open(filepath.c_str(), O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
         res.error = "Failed to open ESI file: " + filepath;
         return res;
     }
-    ifs.seekg(0, std::ios::end);
-    const std::streamoff input_size = ifs.tellg();
-    if (input_size < 0 || input_size > static_cast<std::streamoff>(8U * 1024U * 1024U)) {
-        EsiParseResult res;
-        res.error = "ESI file exceeds the 8 MiB limit or cannot be sized";
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        res.error = "ESI path is not a regular file: " + filepath;
         return res;
     }
-    ifs.seekg(0, std::ios::beg);
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    if (ifs.bad()) {
-        EsiParseResult res;
-        res.error = "Failed while reading the ESI file";
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > 8ULL * 1024ULL * 1024ULL) {
+        ::close(fd);
+        res.error = "ESI file exceeds the 8 MiB limit";
         return res;
     }
-    return parse_esi_string(oss.str());
+    std::string content;
+    std::array<char, 65536U> buf{};
+    for (;;) {
+        const ssize_t n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            res.error = "Failed while reading the ESI file";
+            return res;
+        }
+        if (n == 0) break;
+        if (content.size() + static_cast<std::size_t>(n) > 8ULL * 1024ULL * 1024ULL) {
+            ::close(fd);
+            res.error = "ESI file exceeds the 8 MiB limit";
+            return res;
+        }
+        content.append(buf.data(), static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    return parse_esi_string(content);
 }
 
 }  // namespace simucat::esi

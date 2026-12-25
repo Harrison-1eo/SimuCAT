@@ -256,6 +256,35 @@ TEST_CASE("UDP fixed peer drops an oversized outsider before measuring size") {
     REQUIRE(got.has_value());
     CHECK_EQ(*got, legit.size());
     CHECK_EQ(rx[14], static_cast<uint8_t>(0x5AU));  // strip mode prepends the Ethernet header
+
+    // An oversized datagram from the *pinned* peer (same source port) is not a
+    // legal Ethernet frame at all.  It must be consumed/dropped rather than
+    // permanently wedging a 1514-byte caller behind EMSGSIZE.
+    const uint16_t pinned_port = sender.bound_port();
+    sender.close();
+    const int peer_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    REQUIRE(peer_fd >= 0);
+    sockaddr_in peer_addr{};
+    peer_addr.sin_family = AF_INET;
+    peer_addr.sin_port = htons(pinned_port);
+    REQUIRE(::inet_pton(AF_INET, "127.0.0.1", &peer_addr.sin_addr) == 1);
+    REQUIRE(::bind(peer_fd, reinterpret_cast<sockaddr*>(&peer_addr), sizeof(peer_addr)) == 0);
+    REQUIRE(::sendto(peer_fd, oversized.data(), oversized.size(), 0,
+                     reinterpret_cast<sockaddr*>(&dest), sizeof(dest)) ==
+            static_cast<ssize_t>(oversized.size()));
+    ::close(peer_fd);
+    CHECK(!receiver.recv_frame(rx, 300).has_value());
+    CHECK_EQ(receiver.last_errno(), 0);
+
+    sim::UdpTransport sender2;
+    REQUIRE(sender2.open("127.0.0.1", pinned_port, "127.0.0.1", receiver.bound_port()));
+    std::array<uint8_t, 60> legit2{};
+    legit2[14] = 0x77U;
+    REQUIRE(sender2.send_frame(legit2));
+    auto got2 = receiver.recv_frame(rx, 300);
+    REQUIRE(got2.has_value());
+    CHECK_EQ(*got2, legit2.size());
+    CHECK_EQ(rx[14], static_cast<uint8_t>(0x77U));
 }
 
 TEST_CASE("UDP strip mode keeps a ready frame for a larger buffer after EMSGSIZE") {

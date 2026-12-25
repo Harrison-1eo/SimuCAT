@@ -542,6 +542,7 @@ SdoResult MiniMaster::sdo_upload(uint16_t station_addr,
                                  uint16_t sm0_size,
                                  uint16_t sm1_addr,
                                  uint16_t sm1_size) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
     SdoResult res;
     if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
         return res;
