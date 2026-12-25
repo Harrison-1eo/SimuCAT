@@ -96,6 +96,20 @@ struct OneAxisRig {
     }
 };
 
+bool set_sm_length(sim::MiniMaster& master, uint16_t station, uint16_t base,
+                   uint16_t length) {
+    std::array<uint8_t, 1> off{0U};
+    auto w = master.fpwr(station, static_cast<uint16_t>(base + 6U), off);
+    if (!w || *w != 1U) return false;
+    std::array<uint8_t, 2> len{};
+    proto::write_u16_le(len.data(), length);
+    w = master.fpwr(station, static_cast<uint16_t>(base + 2U), len);
+    if (!w || *w != 1U) return false;
+    std::array<uint8_t, 1> on{1U};
+    w = master.fpwr(station, static_cast<uint16_t>(base + 6U), on);
+    return w && *w == 1U;
+}
+
 struct DeepCall {
     sim::TopologyGraph* bus = nullptr;
     bool parsed = false;
@@ -115,18 +129,19 @@ void* deep_forward_entry(void* arg) {
 
 }  // namespace
 
-TEST_CASE("CiA 402 statusword derives bits 10/12 and supports QuickStop transition 16") {
+TEST_CASE("CSP statusword keeps manual bits 10/12 set and supports QuickStop transition 16") {
+    // BRU5135401_04 p.89: in CSP mode 6041h bit10 (target reached) and bit12
+    // (drive follows command) are always 1, including disabled/fault states.
+    constexpr uint16_t kCspAlways = 0x1400U;
     ServoStage h;
-    CHECK((h.servo->statusword() & 0x1000U) == 0U);
-    CHECK((h.servo->statusword() & 0x0400U) == 0U);
+    CHECK((h.servo->statusword() & kCspAlways) == kCspAlways);
     h.step(0x0006U, 0);
-    CHECK((h.servo->statusword() & 0x1000U) == 0U);
+    CHECK((h.servo->statusword() & kCspAlways) == kCspAlways);
     h.step(0x0007U, 0);
-    CHECK((h.servo->statusword() & 0x1000U) == 0U);
+    CHECK((h.servo->statusword() & kCspAlways) == kCspAlways);
     h.step(0x000FU, 0);
     CHECK(h.servo->pds_state() == sim::Cia402State::OperationEnabled);
-    CHECK((h.servo->statusword() & 0x1000U) != 0U);
-    CHECK((h.servo->statusword() & 0x0400U) != 0U);  // at standstill in window
+    CHECK((h.servo->statusword() & kCspAlways) == kCspAlways);
 
     int32_t target = 0;
     for (int i = 0; i < 10; ++i) {
@@ -134,17 +149,16 @@ TEST_CASE("CiA 402 statusword derives bits 10/12 and supports QuickStop transiti
         h.step(0x000FU, target);
     }
     REQUIRE(h.servo->actual_velocity() > 0);
-    CHECK((h.servo->statusword() & 0x0400U) == 0U);  // moving target is not reached
+    CHECK((h.servo->statusword() & kCspAlways) == kCspAlways);
 
     h.step(0x0002U, target);  // Quick Stop, with actual velocity still present
     REQUIRE(h.servo->pds_state() == sim::Cia402State::QuickStopActive);
-    CHECK((h.servo->statusword() & 0x1000U) == 0U);
-    CHECK((h.servo->statusword() & 0x0400U) == 0U);
+    CHECK((h.servo->statusword() & kCspAlways) == kCspAlways);
 
     // CiA 402 transition 16: release Quick Stop and command Enable Operation.
     h.step(0x000FU, target);
     CHECK(h.servo->pds_state() == sim::Cia402State::OperationEnabled);
-    CHECK((h.servo->statusword() & 0x1000U) != 0U);
+    CHECK((h.servo->statusword() & kCspAlways) == kCspAlways);
 
     h.step(0x0002U, target);
     REQUIRE(h.servo->pds_state() == sim::Cia402State::QuickStopActive);
@@ -157,12 +171,10 @@ TEST_CASE("CiA 402 statusword derives bits 10/12 and supports QuickStop transiti
     faulted.enable();
     faulted.servo->inject_fault(sim::cia402_err::kExternalFault);
     faulted.step(0x000FU, 0);
-    CHECK((faulted.servo->statusword() & 0x1000U) == 0U);
-    CHECK((faulted.servo->statusword() & 0x0400U) == 0U);
+    CHECK((faulted.servo->statusword() & kCspAlways) == kCspAlways);
     for (int i = 0; i < 20; ++i) faulted.step(0x000FU, 0);
     CHECK(faulted.servo->pds_state() == sim::Cia402State::Fault);
-    CHECK((faulted.servo->statusword() & 0x1000U) == 0U);
-    CHECK((faulted.servo->statusword() & 0x0400U) == 0U);
+    CHECK((faulted.servo->statusword() & kCspAlways) == kCspAlways);
 }
 
 TEST_CASE("Invalid PDO mode and invalid soft limits enter fault reaction with controlled deceleration") {
@@ -208,7 +220,7 @@ TEST_CASE("CiA 402 option and configuration object validation") {
     auto* decel = h.od.find_entry(0x6085U, 0U);
     REQUIRE(qs != nullptr && qs->on_write);
     REQUIRE(fr != nullptr && fr->on_write);
-    REQUIRE(max_vel != nullptr && max_vel->on_write);
+    REQUIRE(max_vel != nullptr);          // 607F=0 is legal; no zero rejector
     REQUIRE(decel != nullptr && decel->on_write);
 
     const std::array<uint8_t, 2> option6{6U, 0U};
@@ -222,9 +234,10 @@ TEST_CASE("CiA 402 option and configuration object validation") {
 
     const std::array<uint8_t, 4> zero4{0U, 0U, 0U, 0U};
     const std::array<uint8_t, 4> one4{1U, 0U, 0U, 0U};
-    CHECK_EQ(max_vel->on_write(zero4), sim::sdo_abort::kValueRangeExceeded);
-    CHECK_EQ(decel->on_write(zero4), sim::sdo_abort::kValueRangeExceeded);
-    CHECK_EQ(max_vel->on_write(one4), 0U);
+    CHECK_EQ(decel->on_write(zero4), 0U);  // manual: 6085=0 is forced to 1 on commit
+    CHECK(decel->on_commit);
+    decel->on_commit(zero4);
+    CHECK_EQ(h.od.get_u32(0x6085U, 0U), 1U);
     CHECK_EQ(decel->on_write(one4), 0U);
 }
 
@@ -276,14 +289,20 @@ TEST_CASE("PDO mapping rejects wrong access modes, wrong PDO direction and TOCTO
     {
         OneAxisRig rig;
         REQUIRE(rig.configure_process_fmmus());
-        // Same multi-datagram frame: first shrink SM2, then request SAFEOP.
+        // ET1100 requires disabling an SM before Start/Length/Control can be
+        // changed.  Do the complete disable -> shrink -> enable -> SAFEOP
+        // sequence in one frame; the transition must revalidate the layout.
         proto::FrameBuilder builder;
+        std::array<uint8_t, 1> off{0U};
+        std::array<uint8_t, 1> on{1U};
         std::array<uint8_t, 2> short_len{};
         proto::write_u16_le(short_len.data(), 2U);
         std::array<uint8_t, 2> safeop{};
         proto::write_u16_le(safeop.data(), static_cast<uint16_t>(sim::AlState::SafeOp));
-        REQUIRE(builder.add_datagram(proto::Command::FPWR, 1U, 0x1001U, 0x0812U, short_len));
-        REQUIRE(builder.add_datagram(proto::Command::FPWR, 2U, 0x1001U, 0x0120U, safeop));
+        REQUIRE(builder.add_datagram(proto::Command::FPWR, 1U, 0x1001U, 0x0816U, off));
+        REQUIRE(builder.add_datagram(proto::Command::FPWR, 2U, 0x1001U, 0x0812U, short_len));
+        REQUIRE(builder.add_datagram(proto::Command::FPWR, 3U, 0x1001U, 0x0816U, on));
+        REQUIRE(builder.add_datagram(proto::Command::FPWR, 4U, 0x1001U, 0x0120U, safeop));
         auto frame = builder.build();
         REQUIRE(!frame.empty());
         REQUIRE(rig.tr->send_frame(frame));
@@ -313,10 +332,14 @@ TEST_CASE("AL validates SM direction/ranges/overlap and FMMU ranges; SII Reload 
     {
         OneAxisRig rig;
         // SM3 with ECAT-write direction is not a process-data input.  The
-        // mailbox-only PREOP check accepts it as a staged configuration, but
-        // the PREOP->SAFEOP transition must reject the process layout.
+        // required disable -> write -> enable sequence stages the invalid
+        // configuration; PREOP->SAFEOP must reject the resulting layout.
         const std::array<uint8_t, 1> wrong_control{0x24U};
+        const std::array<uint8_t, 1> off{0U};
+        const std::array<uint8_t, 1> on{1U};
+        CHECK_EQ(*rig.master->fpwr(0x1001U, 0x081EU, off), 1U);
         CHECK_EQ(*rig.master->fpwr(0x1001U, 0x081CU, wrong_control), 1U);
+        CHECK_EQ(*rig.master->fpwr(0x1001U, 0x081EU, on), 1U);
         CHECK(!rig.master->request_al_state(0x1001U, sim::AlState::SafeOp));
     }
     {
@@ -339,7 +362,7 @@ TEST_CASE("AL validates SM direction/ranges/overlap and FMMU ranges; SII Reload 
         REQUIRE(rig.master->request_al_state(0x1001U, sim::AlState::SafeOp));
         REQUIRE(rig.master->request_al_state(0x1001U, sim::AlState::Op));
         const auto before = rig.bus.slave(0).esc.read_sm(2);
-        const std::array<uint8_t, 2> reload{0x00U, 0x03U};
+        const std::array<uint8_t, 2> reload{0x00U, 0x04U};
         CHECK_EQ(*rig.master->fpwr(0x1001U, 0x0502U, reload), 1U);
         std::array<uint8_t, 2> ctrl{};
         CHECK_EQ(*rig.master->fprd(0x1001U, 0x0502U, ctrl), 1U);
@@ -842,11 +865,7 @@ TEST_CASE("PREOP refuses sub-24 mailbox shrink and INIT aborts segmented SDO sta
     REQUIRE(rejected_small.has_value());
     CHECK_EQ(*rejected_small, 0U);
     CHECK_EQ(esc.read_sm(1).length, original);
-    std::array<uint8_t, 2> ok24{};
-    proto::write_u16_le(ok24.data(), 24U);
-    auto accepted24 = rig.master->fpwr(0x1001U, 0x080AU, ok24);
-    REQUIRE(accepted24.has_value());
-    CHECK_EQ(*accepted24, 1U);
+    CHECK(set_sm_length(*rig.master, 0x1001U, 0x0808U, 24U));
     CHECK_EQ(esc.read_sm(1).length, 24U);
 
     // Moving SM1 into register space must be rejected in PREOP as well; the
@@ -917,8 +936,8 @@ TEST_CASE("Real-hardware probe SDO sequence (6502, 1C32/1C33, 2013:6, 203F) succ
 
     auto err203f = rig.master->sdo_upload(0x1001U, 0x203FU, 0U);
     REQUIRE(err203f.ok);
-    REQUIRE(err203f.data.size() == 2U);
-    CHECK_EQ(proto::read_u16_le(err203f.data.data()), 0U);
+    REQUIRE(err203f.data.size() == 4U);  // official DS402 type is UDINT
+    CHECK_EQ(proto::read_u32_le(err203f.data.data()), 0U);
 
     // Verify optional fixed PDO 1702h (19B) / 1B02h (25B) can be assigned in PREOP,
     // SAFEOP is rejected while SM2 is still 12B, and succeeds after resizing SM2 to 19B.
@@ -931,9 +950,7 @@ TEST_CASE("Real-hardware probe SDO sequence (6502, 1C32/1C33, 2013:6, 203F) succ
     CHECK(!rig.master->request_al_state(0x1001U, sim::AlState::SafeOp));
     CHECK_EQ(rig.bus.slave(0).esc.al_status_code(), sim::al_status::kInvalidOutputConfig);
     CHECK(rig.master->request_al_state(0x1001U, sim::AlState::PreOp, true));
-    std::array<uint8_t, 2> sm2_len19{};
-    proto::write_u16_le(sm2_len19.data(), 19U);
-    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x0812U, sm2_len19), 1U);
+    CHECK(set_sm_length(*rig.master, 0x1001U, 0x0810U, 19U));
     CHECK(rig.master->request_al_state(0x1001U, sim::AlState::SafeOp));
 }
 

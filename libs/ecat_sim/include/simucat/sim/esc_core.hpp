@@ -45,6 +45,9 @@ inline constexpr uint16_t kInvalidInputConfig     = 0x001EU;
 inline constexpr uint16_t kInvalidWdogConfig      = 0x001FU;
 inline constexpr uint16_t kPllError               = 0x0032U;
 inline constexpr uint16_t kDcInvalidSyncCycleTime = 0x0035U;
+// BRU5135401_04 p.135: a SYNC0 start time that is already past when DC
+// is enabled is reported in AL Status Code 0x0134 as 0x002D.
+inline constexpr uint16_t kSync0StartTimeError     = 0x002DU;
 }  // namespace al_status
 
 struct FmmuEntry {
@@ -66,7 +69,10 @@ struct SyncManagerConfig {
     uint8_t activate = 0;
     uint8_t pdi_control = 0;
 
-    [[nodiscard]] bool enabled() const noexcept { return (activate & 0x01U) != 0U && length > 0; }
+    // Length == 1 has a special watchdog-only meaning in ET1100 and is not a
+    // usable mailbox/process-data buffer.  Treat it as disabled for data
+    // transfers, consistent with the validation rules.
+    [[nodiscard]] bool enabled() const noexcept { return (activate & 0x01U) != 0U && length > 1U; }
     [[nodiscard]] bool is_mailbox() const noexcept { return (control & 0x03U) == 0x02U; }
     [[nodiscard]] bool is_ecat_write() const noexcept { return (control & 0x0CU) == 0x04U; }
     [[nodiscard]] bool watchdog_enabled() const noexcept { return (control & 0x40U) != 0U; }
@@ -88,6 +94,7 @@ struct DcState {
     uint64_t sync0_count = 0;
     bool sync0_armed = false;
     bool sync0_start_programmed = false;
+    bool sync0_first_pulse_pending = false;
 
     // ET1100: 0x09A4 is the SYNC1 delay relative to a SYNC0 pulse, not an
     // independent period.  0x0998..0x099F is the read-only 64-bit Next SYNC1
@@ -146,6 +153,11 @@ public:
     void set_require_dc_sync0_for_op(bool required) noexcept { require_dc_sync0_for_op_ = required; }
     [[nodiscard]] bool require_dc_sync0_for_op() const noexcept { return require_dc_sync0_for_op_; }
 
+    // Applies a configured DC SYNC0 cycle (nanoseconds) through the same path
+    // as a 0x09A0 register write.  Used to keep the CiA 402 1C32h/1C33h
+    // cycle-time view and the actual DC scheduler coherent.
+    bool set_dc_sync0_cycle_time_ns(uint32_t cycle_time_ns);
+
     // Optional simulated local clock drift in ppm (e.g. +20 ppm to test FRMW
     // drift compensation).  Changing drift at runtime re-anchors the clock so
     // already-accumulated local time is not recomputed with the new rate.
@@ -169,11 +181,7 @@ public:
     // events are coalesced to one callback per slave after all datagrams in a
     // frame have been processed.  Callers that drive process_datagram directly
     // (without begin_frame) retain the old immediate callback behavior.
-    void begin_frame() noexcept {
-        in_frame_ = true;
-        pd_rx_pending_ = false;
-        pd_rx_pending_freerun_ = false;
-    }
+    void begin_frame();
     void end_frame();
     // True for the callback being delivered when the SM2 write that scheduled
     // it happened while SYNC0 was inactive (FreeRun/SM-synchronous path).
@@ -301,6 +309,10 @@ private:
     bool pd_rx_pending_ = false;
     bool pd_rx_pending_freerun_ = false;
     bool pd_rx_event_was_freerun_ = false;
+    // Per-frame bit coverage of SM2 writes.  A watchdog trigger / PD RX event
+    // is raised only after the complete output image was written (possibly by
+    // several datagrams in the same frame).
+    std::vector<uint8_t> sm2_frame_coverage_;
 
     // SII load/apply result (false for malformed images or rejected SM layout).
     bool sii_apply_ok_ = false;

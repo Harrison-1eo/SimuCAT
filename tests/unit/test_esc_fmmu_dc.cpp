@@ -179,16 +179,27 @@ TEST_CASE("Process Data Watchdog expires in OP and falls back to SAFEOP with 0x0
     // PD watchdog status is the 16-bit 0x0440 register, bit0 = PD OK.
     CHECK_EQ(node.esc.read_u16(0x0440U), 0x0001U);
 
-    // Keep alive at +10ms via SM2 write -> stays in OP
+    // Keep alive at +10ms via a COMPLETE 12-byte SM2 write -> stays in OP.
     clock.advance_ns(10'000'000ULL);
-    std::array<uint8_t, 8> out{};
-    CHECK_EQ(*master.fpwr(0x1001U, 0x1100U, out), 1U);
+    std::array<uint8_t, 12> out{};
+    CHECK_EQ(*master.fpwr(0x1001U, 0x1800U, out), 1U);
     bus.step_now();
     CHECK(node.esc.al_state() == sim::AlState::Op);
     CHECK(!node.esc.pd_watchdog_expired());
 
-    // Silence for 25ms -> Watchdog expires! Falls back to SAFEOP | ERROR with 0x001B
-    clock.advance_ns(25'000'000ULL);
+    // 15ms after that valid write is still inside the 20ms window.
+    clock.advance_ns(15'000'000ULL);
+    bus.step_now();
+    CHECK(node.esc.al_state() == sim::AlState::Op);
+
+    // A one-byte SM2 write 19ms after the valid write is not a complete SM
+    // buffer write and must not reset the watchdog; two more ms expire it.
+    clock.advance_ns(4'000'000ULL);
+    std::array<uint8_t, 1> partial{};
+    CHECK_EQ(*master.fpwr(0x1001U, 0x1800U, partial), 1U);
+    bus.step_now();
+    CHECK(node.esc.al_state() == sim::AlState::Op);
+    clock.advance_ns(2'000'000ULL);
     bus.step_now();
     CHECK(node.esc.pd_watchdog_expired());
     CHECK(node.esc.al_state() == sim::AlState::SafeOp);
@@ -268,6 +279,13 @@ TEST_CASE("Security & spec regressions: high-addr FMMU, empty SM1 WKC=0, RO WKC=
     // 1. Reading empty SM1 mailbox must return WKC == 0 (no stale bytes)
     std::array<uint8_t, 128> mbx_buf{};
     CHECK_EQ(*master.fprd(0x1001U, 0x1400U, mbx_buf), 0U);
+    // The mailbox-empty guard must also cover broadcast OR reads and FMMU
+    // logical reads (both paths previously returned stale bytes with WKC > 0).
+    std::array<uint8_t, 32> brd_buf{};
+    CHECK_EQ(*master.brd(0x1400U, brd_buf), 0U);
+    CHECK(master.configure_fmmu(0x1001U, 1U,
+                                sim::FmmuEntry{128U, 128U, 0U, 7U, 0x1400U, 0U, 0x01U, 0x01U}));
+    CHECK_EQ(*master.lrd(128U, mbx_buf), 0U);
 
     // 2. Writing strictly read-only register 0x0000 must return WKC == 0
     std::array<uint8_t, 2> ro_wr = {0x99, 0x99};

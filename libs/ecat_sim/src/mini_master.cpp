@@ -38,6 +38,8 @@ MiniMaster::MiniMaster(ITransport& transport, int recv_timeout_ms)
 
 std::optional<std::vector<uint8_t>> MiniMaster::transact_frame(const proto::FrameBuilder& builder) {
     auto tx = builder.build();
+    auto tx_view = proto::FrameView::parse(tx);
+    if (!tx_view) return std::nullopt;
     if (!transport_.send_frame(tx)) {
         return std::nullopt;
     }
@@ -47,6 +49,31 @@ std::optional<std::vector<uint8_t>> MiniMaster::transact_frame(const proto::Fram
         return std::nullopt;
     }
     rx.resize(*n);
+    auto rx_view = proto::FrameView::parse(rx);
+    if (!rx_view || rx_view->datagram_count() != tx_view->datagram_count()) {
+        return std::nullopt;
+    }
+    // Correlate every reply datagram with the request: stale, reordered or
+    // unrelated EtherCAT frames must never be consumed as this transaction's
+    // register/PDO data.  APxx auto-increment legitimately changes ADP, so
+    // only ADP is exempt for those commands.
+    for (std::size_t i = 0; i < tx_view->datagram_count(); ++i) {
+        auto a = tx_view->datagram_at(i);
+        auto b = rx_view->datagram_at(i);
+        if (!a || !b) return std::nullopt;
+        if (a->raw_cmd() != b->raw_cmd() || a->idx() != b->idx() ||
+            a->ado() != b->ado() || a->data().size() != b->data().size()) {
+            return std::nullopt;
+        }
+        if (!proto::is_auto_increment_cmd(a->cmd()) &&
+            !proto::is_broadcast_cmd(a->cmd()) && a->adp() != b->adp()) {
+            return std::nullopt;
+        }
+        if (proto::is_logical_cmd(a->cmd()) &&
+            a->logical_addr() != b->logical_addr()) {
+            return std::nullopt;
+        }
+    }
     return rx;
 }
 
@@ -410,12 +437,13 @@ SdoResult MiniMaster::sdo_download(uint16_t station_addr,
     }
     if (((*resp)[2] >> 5U) != 3U) return res;
 
-    // Send remaining segments if data exceeded first frame
+    // Send remaining segments if data exceeded first frame.  In CoE the
+    // mailbox frame length carries the segment payload; use the full space
+    // available in a 9-byte mailbox+CoE+SDO-segment envelope rather than the
+    // historical seven CANopen bytes.
     std::size_t offset = first_chunk;
     uint8_t toggle = 0U;
-    // CiA 301/ETG.1000.6 SDO segment data is always seven bytes.  The mailbox
-    // size affects only the initial (non-segmented) chunk capacity.
-    const std::size_t max_seg = 7U;
+    const std::size_t max_seg = sm0_size > 9U ? static_cast<std::size_t>(sm0_size - 9U) : 1U;
     while (offset < data.size()) {
         const std::size_t chunk = std::min(data.size() - offset, max_seg);
         const bool is_last = (offset + chunk >= data.size());
@@ -527,9 +555,15 @@ SdoResult MiniMaster::sdo_upload(uint16_t station_addr,
         const std::size_t raw_bytes = sresp->size() - 3U;
         const uint8_t n = static_cast<uint8_t>((scmd >> 1U) & 0x07U);
         const bool is_last = (scmd & 0x01U) != 0U;
-        if (raw_bytes != 7U) return res;
-        if (!is_last && n != 0U) return res;
-        const std::size_t valid = 7U - n;
+        std::size_t valid = raw_bytes;
+        if (raw_bytes == 7U) {
+            valid = 7U - std::min<std::size_t>(n, 7U);
+        } else if (raw_bytes > 7U) {
+            if (n != 0U) return res;
+        } else if (!is_last) {
+            return res;
+        }
+        if (!is_last && (valid == 0U || (raw_bytes == 7U && n != 0U))) return res;
         if (res.data.size() + valid > total_size) return res;
         if (valid == 0U && !is_last) return res;  // no progress: never spin forever on a broken peer
         res.data.insert(res.data.end(), sresp->begin() + 3, sresp->begin() + 3 + static_cast<std::ptrdiff_t>(valid));

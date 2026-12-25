@@ -10,6 +10,21 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Match the Makefile's early, actionable compiler gate.  Otherwise an old
+# libstdc++ (for example Ubuntu 20.04 GCC 9) configures successfully and then
+# fails with a wall of missing-<span> errors.  GCC 10+/Clang 11+ recommended.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_QUIET TRUE)
+check_cxx_source_compiles(
+    "#include <span>\nint main() { std::span<int> s; (void)s; return 0; }"
+    SIMUCAT_COMPILER_HAS_SPAN)
+if(NOT SIMUCAT_COMPILER_HAS_SPAN)
+    message(FATAL_ERROR
+        "SimuCAT requires a C++20 compiler with <span> "
+        "(GCC 10+/Clang 11+ recommended; Ubuntu 20.04 GCC 9 is unsupported)")
+endif()
+
 include(GNUInstallDirs)
 
 option(SIMUCAT_BUILD_TESTS "Build SimuCAT unit and integration tests" ON)
@@ -59,11 +74,9 @@ install(DIRECTORY libs/ecat_sim/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 install(DIRECTORY devices/ DESTINATION ${CMAKE_INSTALL_DATADIR}/simucat/devices)
 install(FILES README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md
         PHASE1_AUDIT_REPORT.md simucat_design_manual.md
-        docs/hardware-verification.md
-        docs/real-probe-hold-2026-12-25.log
-        docs/real-probe-step1000-2026-12-25.log
         DESTINATION ${CMAKE_INSTALL_DOCDIR})
-# Keep source-relative documentation links working in installed trees too.
+# Keep source-relative documentation links and probe evidence together in one
+# installed docs tree (do not install a second copy at the doc root).
 install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
 install(EXPORT SimuCATTargets
         FILE SimuCATTargets.cmake

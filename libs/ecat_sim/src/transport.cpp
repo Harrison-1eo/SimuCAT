@@ -140,6 +140,13 @@ bool trusted_directory_components(const std::string& dir, int& error_number) {
             }
             continue;
         }
+        // The owner of a directory can rename or unlink entries even when the
+        // mode bits are 0755 (group/other read-only).  Only our own directories
+        // and root-owned ancestors are trusted for the bind/unlink lifetime.
+        if (st.st_uid != ::geteuid() && st.st_uid != 0) {
+            error_number = EACCES;
+            return false;
+        }
         if (!S_ISDIR(st.st_mode)) {
             error_number = ENOTDIR;
             return false;
@@ -171,6 +178,13 @@ bool socket_directory_safe(const std::string& path, int& error_number) {
         }
         if (!S_ISDIR(st.st_mode)) {
             error_number = ENOTDIR;
+            return false;
+        }
+        // Owner can modify the directory independent of group/world write
+        // bits.  An ancestor owned by another unprivileged user is not a
+        // stable pathname trust boundary.
+        if (st.st_uid != ::geteuid() && st.st_uid != 0) {
+            error_number = EACCES;
             return false;
         }
         if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
@@ -1099,58 +1113,57 @@ std::optional<std::size_t> UdpTransport::recv_frame(std::span<uint8_t> buffer, i
 #endif
     };
 
+    // Inspect from a maximum-size scratch buffer.  This is the key ordering
+    // rule: check who sent a datagram BEFORE reacting to its size.  With a
+    // fixed peer, an oversized datagram from any other source is consumed and
+    // discarded so it cannot occupy the socket queue forever and starve the
+    // legitimate peer; an allowed peer's too-small-buffer case remains queued
+    // for the caller's larger retry.  Dynamic discovery is deliberately not
+    // pinned on an undersized packet (existing contract).
+    std::array<uint8_t, 65536U> scratch{};
     sockaddr_in src{};
+    const auto peeked = recv_udp_checked(scratch.data(), scratch.size(), src, MSG_PEEK);
+    if (!peeked.has_value()) return std::nullopt;
+
+    if ((peer_pinned_ || !allow_dynamic_peer_) && !source_allowed(src)) {
+        sockaddr_in ignored{};
+        (void)recv_udp_checked(scratch.data(), scratch.size(), ignored, 0);
+        clear_last_error();
+        return std::nullopt;
+    }
+
+    const std::size_t total = *peeked + (strip_eth_header_ ? proto::kEthHeaderSize : 0U);
+    if (total > buffer.size()) {
+        set_last_error(strip_eth_header_
+                           ? "UDP receive buffer is too small for Ethernet header and payload"
+                           : "UDP receive buffer is too small for datagram",
+                       EMSGSIZE);
+        return std::nullopt;
+    }
+    if (!peer_pinned_ && allow_dynamic_peer_ && !source_allowed(src)) return std::nullopt;
+
+    // Consume the peeked datagram and copy it from the full scratch buffer.
+    sockaddr_in consumed_src{};
+    const auto n = recv_udp_checked(scratch.data(), scratch.size(), consumed_src, 0);
+    if (!n.has_value() || *n != *peeked) return std::nullopt;
+
     if (!strip_eth_header_) {
-        // Raw mode uses the same peek-before-consume rule: an undersized
-        // receive must leave the datagram queued for a larger retry.
-        const auto peeked = recv_udp_checked(buffer.data(), buffer.size(), src, MSG_PEEK);
-        if (!peeked.has_value()) return std::nullopt;
-        if (!source_allowed(src)) {
-            sockaddr_in ignored{};
-            (void)recv_udp_checked(buffer.data(), buffer.size(), ignored, 0);
-            return std::nullopt;
-        }
-        const auto n = recv_udp_checked(buffer.data(), buffer.size(), src, 0);
-        if (!n.has_value() || *n != *peeked) return std::nullopt;
+        std::memcpy(buffer.data(), scratch.data(), *n);
         return *n;
     }
 
-    if (buffer.size() <= proto::kEthHeaderSize) {
-        // Poll already confirmed a datagram is ready.  Do not call recv and
-        // consume it: report EMSGSIZE and leave it queued until the caller
-        // retries with a buffer that can hold the synthesized Ethernet header.
-        set_last_error("UDP receive buffer is too small for Ethernet header", EMSGSIZE);
-        return std::nullopt;
-    }
-    const std::size_t payload_capacity = buffer.size() - proto::kEthHeaderSize;
-    // First inspect the complete datagram without consuming it.  This catches
-    // every undersized buffer (not just one too small for the header), leaving
-    // the datagram queued so a correctly sized retry receives the same frame.
-    const auto peeked = recv_udp_checked(buffer.data() + proto::kEthHeaderSize,
-                                         payload_capacity, src, MSG_PEEK);
-    if (!peeked.has_value()) return std::nullopt;
-    if (!source_allowed(src)) {
-        // Consume and discard a disallowed sender's peeked datagram.
-        sockaddr_in ignored{};
-        (void)recv_udp_checked(buffer.data() + proto::kEthHeaderSize,
-                               payload_capacity, ignored, 0);
-        return std::nullopt;
-    }
-    const auto n = recv_udp_checked(buffer.data() + proto::kEthHeaderSize,
-                                    payload_capacity, src, 0);
-    if (!n.has_value() || *n != *peeked) return std::nullopt;
-
-    // Synthesize Ethernet II header (EtherType 0x88A4) around UDP EtherCAT payload,
-    // zero-padding to Ethernet minimum 60 bytes so PCAP captures pass Wireshark validation.
+    // Synthesize Ethernet II header (EtherType 0x88A4) around the UDP
+    // EtherCAT payload, zero-padding to the Ethernet 60-byte minimum.
     std::memcpy(buffer.data(), proto::kBroadcastMac.data(), 6);
     std::memcpy(buffer.data() + 6, proto::kDefaultMasterMac.data(), 6);
     proto::write_u16_be(buffer.data() + 12, proto::kEtherTypeEtherCAT);
-    std::size_t total = proto::kEthHeaderSize + *n;
-    if (total < proto::kMinEthFrameSize && buffer.size() >= proto::kMinEthFrameSize) {
-        std::memset(buffer.data() + total, 0, proto::kMinEthFrameSize - total);
-        total = proto::kMinEthFrameSize;
+    std::memcpy(buffer.data() + proto::kEthHeaderSize, scratch.data(), *n);
+    std::size_t out_size = proto::kEthHeaderSize + *n;
+    if (out_size < proto::kMinEthFrameSize && buffer.size() >= proto::kMinEthFrameSize) {
+        std::memset(buffer.data() + out_size, 0, proto::kMinEthFrameSize - out_size);
+        out_size = proto::kMinEthFrameSize;
     }
-    return total;
+    return out_size;
 }
 
 void UdpTransport::close() {
@@ -1427,12 +1440,18 @@ bool VethRawTransport::send_frame(std::span<const uint8_t> frame) {
     sll.sll_protocol = htons(proto::kEtherTypeEtherCAT);
     sll.sll_ifindex = ifindex_;
     std::lock_guard<std::mutex> lock(sent_mutex_);
-    // Fail closed instead of forgetting an in-flight own frame and later
-    // feeding our own response back into the topology as a master request.
-    if (sent_frames_.size() >= 4096U) {
-        set_last_error("veth outgoing frame tracking limit reached", ENOBUFS);
-        return false;
+    // Record before sendto while holding the same mutex the receive path
+    // uses, so an immediate PACKET_OUTGOING echo cannot escape suppression.
+    // Expire old entries and evict the oldest on overflow: a burst or a
+    // paused receiver must not permanently strand the transport in ENOBUFS.
+    const auto now = std::chrono::steady_clock::now();
+    while (!sent_frames_.empty() &&
+           now - sent_frames_.front().when > std::chrono::seconds(2)) {
+        sent_frames_.pop_front();
     }
+    if (sent_frames_.size() >= 4096U) sent_frames_.pop_front();
+    sent_frames_.push_back(SentFrame{now, std::vector<uint8_t>(frame.begin(), frame.end())});
+
     ssize_t n = -1;
     do {
         n = ::sendto(fd_, frame.data(), frame.size(), 0,
@@ -1440,14 +1459,15 @@ bool VethRawTransport::send_frame(std::span<const uint8_t> frame) {
     } while (n < 0 && errno == EINTR);
     if (n < 0) {
         const int e = errno;
+        sent_frames_.pop_back();
         set_last_error("veth send failed: " + std::string(std::strerror(e)), e);
         return false;
     }
     if (n != static_cast<ssize_t>(frame.size())) {
+        sent_frames_.pop_back();
         set_last_error("veth send was short", EIO);
         return false;
     }
-    sent_frames_.emplace_back(frame.begin(), frame.end());
     return true;
 }
 
@@ -1515,9 +1535,9 @@ std::optional<std::size_t> VethRawTransport::recv_frame(std::span<uint8_t> buffe
                 std::lock_guard<std::mutex> lock(sent_mutex_);
                 const auto it = std::find_if(
                     sent_frames_.begin(), sent_frames_.end(),
-                    [&](const std::vector<uint8_t>& sent) {
-                        return sent.size() == static_cast<std::size_t>(n) &&
-                               std::memcmp(sent.data(), buffer.data(), sent.size()) == 0;
+                    [&](const SentFrame& sent) {
+                        return sent.data.size() == static_cast<std::size_t>(n) &&
+                               std::memcmp(sent.data.data(), buffer.data(), sent.data.size()) == 0;
                     });
                 if (it != sent_frames_.end()) {
                     sent_frames_.erase(it);

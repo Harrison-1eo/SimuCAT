@@ -224,7 +224,10 @@ int main(int argc, char** argv) {
             }
             char* end = NULL;
             errno = 0;
-            long parsed = strtol(argv[++i], &end, 0);
+            // Real-axis commands are decimal counts only.  Base 0 silently
+            // treats e.g. 020000 as 8192, which is a dangerous ambiguity for
+            // a motion command; reject it rather than reinterpret it.
+            long parsed = strtol(argv[++i], &end, 10);
             if (errno != 0 || end == argv[i] || *end != '\0' || parsed < -10000 || parsed > 10000) {
                 fprintf(stderr, "Refusing --step outside [-10000, 10000] counts\n");
                 return 2;

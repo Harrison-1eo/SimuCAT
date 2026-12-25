@@ -309,6 +309,9 @@ void apply_slave_kv(TopologySlaveSpec& sp, const std::string& key, const std::st
     } else if (key == "max_acceleration_cps2") {
         sp.servo_cfg.max_acceleration_cps2 =
             parse_finite_double(val, 1.0, kMaxServoU32Parameter, "max_acceleration_cps2");
+    } else if (key == "max_deceleration_cps2") {
+        sp.servo_cfg.max_deceleration_cps2 =
+            parse_finite_double(val, 1.0, kMaxServoU32Parameter, "max_deceleration_cps2");
     } else if (key == "quick_stop_decel_cps2") {
         sp.servo_cfg.quick_stop_decel_cps2 =
             parse_finite_double(val, 1.0, kMaxServoU32Parameter, "quick_stop_decel_cps2");
@@ -624,8 +627,14 @@ TopologyLoadResult TopologyLoader::parse_string(const std::string& yaml_text,
                     res.config.wire_delay_ns = static_cast<uint32_t>(
                         parse_integer(val, 0, 1000000, "wire_delay_ns"));
                 } else if (key == "cycle_time_us") {
-                    res.config.cycle_time_us = static_cast<uint32_t>(
-                        parse_integer(val, 1, 1000000, "cycle_time_us"));
+                    const long long cycle_us = parse_integer(val, 1, 1000000, "cycle_time_us");
+                    // BRU5135401_04 C13.05: the Lexium 18ME sync cycle must be
+                    // a positive integer multiple of 125 us (otherwise Er74.0).
+                    if ((cycle_us % 125LL) != 0LL) {
+                        throw std::invalid_argument(
+                            "cycle_time_us must be a multiple of 125 (Lexium 18ME C13.05)");
+                    }
+                    res.config.cycle_time_us = static_cast<uint32_t>(cycle_us);
                 } else if (key == "require_dc_sync0") {
                     res.config.require_dc_sync0 = parse_bool_value(val, "require_dc_sync0");
                 } else {
@@ -777,6 +786,10 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
     }
     if (cfg.cycle_time_us > 1'000'000U) {
         error_out = "cycle_time_us exceeds the 1 second maximum";
+        return false;
+    }
+    if ((cfg.cycle_time_us % 125U) != 0U) {
+        error_out = "cycle_time_us must be a multiple of 125 (Lexium 18ME C13.05)";
         return false;
     }
     if (cfg.wire_delay_ns > 1'000'000U) {
@@ -1024,7 +1037,9 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
 
     const auto make_behavior = [&prepared, &cfg](std::size_t i) {
         auto behavior = std::make_unique<Cia402ServoDevice>(prepared[i].servo_cfg);
-        behavior->set_cycle_time_us(cfg.cycle_time_us);
+        if (!behavior->set_cycle_time_us(cfg.cycle_time_us)) {
+            throw std::invalid_argument("invalid cycle_time_us for servo");
+        }
         return behavior;
     };
 

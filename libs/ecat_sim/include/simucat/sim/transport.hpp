@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -226,8 +227,14 @@ private:
     // Constraint: a local master sharing the interface must use a distinct
     // frame/MAC; a byte-identical frame emitted concurrently is inherently
     // indistinguishable at the AF_PACKET boundary.  Overflow fails closed.
+    struct SentFrame {
+        std::chrono::steady_clock::time_point when;
+        std::vector<uint8_t> data;
+    };
     std::mutex sent_mutex_;
-    std::deque<std::vector<uint8_t>> sent_frames_;
+    // Entries expire after a short grace period instead of permanently
+    // exhausting a hard limit after a burst or scheduling stall.
+    std::deque<SentFrame> sent_frames_;
 };
 #endif
 

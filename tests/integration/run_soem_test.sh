@@ -87,16 +87,37 @@ if [ "$READY" -ne 1 ] || ! kill -0 "$SIM_PID" 2>/dev/null; then
     exit 1
 fi
 
+SOEM_PREFIX="${SOEM_PREFIX:-/usr/local}"
+SOEM_INCLUDE_DIR="${SOEM_INCLUDE_DIR:-$SOEM_PREFIX/include}"
+SOEM_LIB_DIR="${SOEM_LIB_DIR:-$SOEM_PREFIX/lib}"
+SLAVEINFO="${SLAVEINFO:-$SOEM_PREFIX/bin/slaveinfo}"
+CC_BIN="${CC:-gcc}"
+if [ ! -f "$SOEM_INCLUDE_DIR/soem/ethercat.h" ]; then
+    echo "[L3] SOEM headers not found under SOEM_INCLUDE_DIR=$SOEM_INCLUDE_DIR;" \
+         "set SOEM_PREFIX/SOEM_INCLUDE_DIR (SOEM v1.4.0 is tested)." >&2
+    exit 1
+fi
+if [ ! -f "$SOEM_LIB_DIR/libsoem.a" ] && [ ! -f "$SOEM_LIB_DIR/libsoem.so" ]; then
+    echo "[L3] libsoem not found under SOEM_LIB_DIR=$SOEM_LIB_DIR;" \
+         "set SOEM_LIB_DIR or build/install SOEM v1.4.0." >&2
+    exit 1
+fi
+if [ ! -x "$SLAVEINFO" ]; then
+    echo "[L3] slaveinfo not found at $SLAVEINFO;" \
+         "set SLAVEINFO or add its directory to PATH." >&2
+    exit 1
+fi
 echo "[L3] Compiling SOEM 3-Axis Lexium 18ME CSP Master..."
-gcc -O2 -I/usr/local/include/soem "$SCRIPT_DIR/soem_lexium3_csp.c" \
+$CC_BIN -O2 -I"$SOEM_INCLUDE_DIR" -L"$SOEM_LIB_DIR" "$SCRIPT_DIR/soem_lexium3_csp.c" \
     -lsoem -lpthread -lrt -lm -o "$SOEM_BIN"
 echo "[L3] Compiling and smoke-testing the safe hardware probe..."
-gcc -O2 -Wall -Wextra -I/usr/local/include/soem "$SCRIPT_DIR/soem_lexium3_probe.c" \
+$CC_BIN -O2 -Wall -Wextra -I"$SOEM_INCLUDE_DIR" -L"$SOEM_LIB_DIR" \
+    "$SCRIPT_DIR/soem_lexium3_probe.c" \
     -lsoem -lpthread -lrt -lm -o "$PROBE_BIN"
 "$PROBE_BIN" --help >/dev/null
 
 echo "[L3] Running unmodified SOEM slaveinfo..."
-slaveinfo "$IF_MASTER" -map -sdo
+"$SLAVEINFO" "$IF_MASTER" -map -sdo
 
 echo "[L3] Running SOEM 3-Axis Lexium 18ME CSP + 1ms DC SYNC0..."
 "$SOEM_BIN" "$IF_MASTER"

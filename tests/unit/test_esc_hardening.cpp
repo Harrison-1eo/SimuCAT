@@ -37,6 +37,40 @@ using namespace simucat;
 
 namespace {
 thread_local int g_alloc_fail_after = -1;
+
+// ET1100 only allows Start/Length/Control writes while the SM is disabled.
+bool write_sm_field(sim::MiniMaster& master, std::size_t sm_index, uint16_t offset,
+                    std::span<const uint8_t> value) {
+    const uint16_t base = static_cast<uint16_t>(0x0800U + sm_index * 8U);
+    std::array<uint8_t, 1> off{0U};
+    auto w = master.fpwr(0x1001U, static_cast<uint16_t>(base + 6U), off);
+    if (!w || *w != 1U) return false;
+    w = master.fpwr(0x1001U, static_cast<uint16_t>(base + offset), value);
+    if (!w || *w != 1U) return false;
+    std::array<uint8_t, 1> on{1U};
+    w = master.fpwr(0x1001U, static_cast<uint16_t>(base + 6U), on);
+    return w && *w == 1U;
+}
+
+bool write_sm_config(sim::MiniMaster& master, std::size_t sm_index, uint16_t start,
+                     uint16_t length, uint8_t control) {
+    const uint16_t base = static_cast<uint16_t>(0x0800U + sm_index * 8U);
+    std::array<uint8_t, 1> off{0U};
+    auto w = master.fpwr(0x1001U, static_cast<uint16_t>(base + 6U), off);
+    if (!w || *w != 1U) return false;
+    std::array<uint8_t, 2> st{}, len{};
+    proto::write_u16_le(st.data(), start);
+    proto::write_u16_le(len.data(), length);
+    w = master.fpwr(0x1001U, base, st);
+    if (!w || *w != 1U) return false;
+    w = master.fpwr(0x1001U, static_cast<uint16_t>(base + 2U), len);
+    if (!w || *w != 1U) return false;
+    w = master.fpwr(0x1001U, static_cast<uint16_t>(base + 4U), std::span<const uint8_t>(&control, 1U));
+    if (!w || *w != 1U) return false;
+    std::array<uint8_t, 1> on{1U};
+    w = master.fpwr(0x1001U, static_cast<uint16_t>(base + 6U), on);
+    return w && *w == 1U;
+}
 }
 
 // Allocation-failure injection used by the FrameBuilder strong-exception test.
@@ -212,7 +246,7 @@ TEST_CASE("PD RX events are coalesced per slave per frame with real elapsed dt")
 
     // Same timestamp again: dt must be exactly zero, not a fallback 1 ms.
     proto::FrameBuilder direct_again;
-    REQUIRE(direct_again.add_datagram(proto::Command::FPWR, 4U, 0x1001U, 0x1000U, d2));
+    REQUIRE(direct_again.add_datagram(proto::Command::FPWR, 4U, 0x1001U, 0x1000U, d0));
     REQUIRE(direct_again.add_datagram(proto::Command::FPWR, 5U, 0x1001U, 0x1004U, d1));
     REQUIRE(master.transact_frame(direct_again).has_value());
     CHECK_EQ(counting->cycles, 2);
@@ -255,7 +289,7 @@ TEST_CASE("AL status codes use the ETG numeric values for SM, FMMU and DC failur
         REQUIRE(master.assign_station_addresses(1, 0x1001U));
         std::array<uint8_t, 2> short_len{};
         proto::write_u16_le(short_len.data(), 8U);
-        REQUIRE(master.fpwr(0x1001U, 0x0802U, short_len));
+        REQUIRE(write_sm_field(master, 0U, 2U, short_len));
         CHECK(!master.request_al_state(0x1001U, sim::AlState::PreOp));
         CHECK_EQ(node.esc.al_status_code(), 0x0016U);
         CHECK_EQ(node.esc.al_status_code(), sim::al_status::kInvalidMailboxConfig);
@@ -273,7 +307,7 @@ TEST_CASE("AL status codes use the ETG numeric values for SM, FMMU and DC failur
         const auto sm0 = node.esc.read_sm(0);
         std::array<uint8_t, 2> overlap_start{};
         proto::write_u16_le(overlap_start.data(), sm0.start_addr);
-        REQUIRE(master.fpwr(0x1001U, 0x0808U, overlap_start));
+        REQUIRE(write_sm_field(master, 1U, 0U, overlap_start));
         CHECK(!master.request_al_state(0x1001U, sim::AlState::PreOp));
         CHECK_EQ(node.esc.al_status_code(), 0x0016U);
         CHECK_EQ(node.esc.al_status_code(), sim::al_status::kInvalidMailboxConfig);
@@ -289,7 +323,7 @@ TEST_CASE("AL status codes use the ETG numeric values for SM, FMMU and DC failur
         REQUIRE(master.assign_station_addresses(1, 0x1001U));
         std::array<uint8_t, 2> bad_start{};
         proto::write_u16_le(bad_start.data(), 0x0100U);
-        REQUIRE(master.fpwr(0x1001U, 0x0800U, bad_start));
+        REQUIRE(write_sm_field(master, 0U, 0U, bad_start));
         CHECK(!master.request_al_state(0x1001U, sim::AlState::PreOp));
         CHECK_EQ(node.esc.al_status_code(), 0x0016U);
     }
@@ -302,16 +336,7 @@ TEST_CASE("AL status codes use the ETG numeric values for SM, FMMU and DC failur
         sim::LockstepTransport tr([&](std::span<uint8_t> f) { bus.process_frame(f); });
         sim::MiniMaster master(tr);
         REQUIRE(master.assign_station_addresses(1, 0x1001U));
-        std::array<uint8_t, 2> bad_start{};
-        proto::write_u16_le(bad_start.data(), 0x0600U);
-        std::array<uint8_t, 2> len{};
-        proto::write_u16_le(len.data(), 8U);
-        std::array<uint8_t, 1> ctrl{0x24U};
-        std::array<uint8_t, 1> active{0x01U};
-        REQUIRE(master.fpwr(0x1001U, 0x0820U, bad_start));
-        REQUIRE(master.fpwr(0x1001U, 0x0822U, len));
-        REQUIRE(master.fpwr(0x1001U, 0x0824U, ctrl));
-        REQUIRE(master.fpwr(0x1001U, 0x0826U, active));
+        REQUIRE(write_sm_config(master, 3U, 0x0600U, 8U, 0x24U));
         CHECK(!master.request_al_state(0x1001U, sim::AlState::PreOp));
         CHECK_EQ(node.esc.al_status_code(), 0x0017U);
     }
@@ -325,16 +350,7 @@ TEST_CASE("AL status codes use the ETG numeric values for SM, FMMU and DC failur
         sim::MiniMaster master(tr);
         REQUIRE(master.assign_station_addresses(1, 0x1001U));
         const auto sm2 = node.esc.read_sm(2);
-        std::array<uint8_t, 2> overlap_start{};
-        proto::write_u16_le(overlap_start.data(), sm2.start_addr);
-        std::array<uint8_t, 2> len{};
-        proto::write_u16_le(len.data(), 8U);
-        std::array<uint8_t, 1> ctrl{0x24U};
-        std::array<uint8_t, 1> active{0x01U};
-        REQUIRE(master.fpwr(0x1001U, 0x0820U, overlap_start));
-        REQUIRE(master.fpwr(0x1001U, 0x0822U, len));
-        REQUIRE(master.fpwr(0x1001U, 0x0824U, ctrl));
-        REQUIRE(master.fpwr(0x1001U, 0x0826U, active));
+        REQUIRE(write_sm_config(master, 3U, sm2.start_addr, 8U, 0x24U));
         CHECK(!master.request_al_state(0x1001U, sim::AlState::PreOp));
         CHECK_EQ(node.esc.al_status_code(), 0x0017U);
     }
@@ -347,8 +363,8 @@ TEST_CASE("AL status codes use the ETG numeric values for SM, FMMU and DC failur
         sim::LockstepTransport tr([&](std::span<uint8_t> f) { bus.process_frame(f); });
         sim::MiniMaster master(tr);
         REQUIRE(master.assign_station_addresses(1, 0x1001U));
-        std::array<uint8_t, 2> zero_len{};
-        REQUIRE(master.fpwr(0x1001U, 0x0812U, zero_len));
+        const auto sm2 = node.esc.read_sm(2);
+        REQUIRE(write_sm_config(master, 2U, sm2.start_addr, 0U, sm2.control));
         REQUIRE(master.request_al_state(0x1001U, sim::AlState::PreOp));
         CHECK(!master.request_al_state(0x1001U, sim::AlState::SafeOp));
         CHECK_EQ(node.esc.al_status_code(), 0x001DU);
@@ -361,8 +377,8 @@ TEST_CASE("AL status codes use the ETG numeric values for SM, FMMU and DC failur
         sim::LockstepTransport tr([&](std::span<uint8_t> f) { bus.process_frame(f); });
         sim::MiniMaster master(tr);
         REQUIRE(master.assign_station_addresses(1, 0x1001U));
-        std::array<uint8_t, 2> zero_len{};
-        REQUIRE(master.fpwr(0x1001U, 0x081AU, zero_len));
+        const auto sm3 = node.esc.read_sm(3);
+        REQUIRE(write_sm_config(master, 3U, sm3.start_addr, 0U, sm3.control));
         REQUIRE(master.request_al_state(0x1001U, sim::AlState::PreOp));
         CHECK(!master.request_al_state(0x1001U, sim::AlState::SafeOp));
         CHECK_EQ(node.esc.al_status_code(), 0x001EU);
@@ -397,7 +413,9 @@ TEST_CASE("AL status codes use the ETG numeric values for SM, FMMU and DC failur
         CHECK_EQ(node.esc.al_status_code(), 0x001DU);
     }
 
-    // Physically overlapping FMMUs (start+len ranges, not just equal starts).
+    // Physically aliased FMMUs are legal (ET1100 permits multiple FMMUs to
+    // map the same physical memory).  Both logical ranges write their data
+    // in ascending FMMU order.
     {
         sim::VirtualStepClock clock(1'000'000ULL);
         sim::TopologyGraph bus(clock);
@@ -410,8 +428,15 @@ TEST_CASE("AL status codes use the ETG numeric values for SM, FMMU and DC failur
         CHECK(master.configure_fmmu(0x1001U, 1U,
                                     sim::FmmuEntry{4U, 4U, 0U, 7U, 0x1102U, 0U, 0x02U, 0x01U}));
         REQUIRE(master.request_al_state(0x1001U, sim::AlState::PreOp));
-        CHECK(!master.request_al_state(0x1001U, sim::AlState::SafeOp));
-        CHECK_EQ(node.esc.al_status_code(), 0x001DU);
+        CHECK(master.request_al_state(0x1001U, sim::AlState::SafeOp));
+        std::array<uint8_t, 8> data{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+        CHECK_EQ(*master.lwr(0U, data), 1U);
+        CHECK_EQ(node.esc.read_u8(0x1100U), 1U);
+        CHECK_EQ(node.esc.read_u8(0x1101U), 2U);
+        CHECK_EQ(node.esc.read_u8(0x1102U), 5U);
+        CHECK_EQ(node.esc.read_u8(0x1103U), 6U);
+        CHECK_EQ(node.esc.read_u8(0x1104U), 7U);
+        CHECK_EQ(node.esc.read_u8(0x1105U), 8U);
     }
 
     // DC SYNC0 cycle time zero -> 0x0035, not 0x001A Synchronization error.
@@ -429,6 +454,62 @@ TEST_CASE("AL status codes use the ETG numeric values for SM, FMMU and DC failur
         CHECK_EQ(node.esc.al_status_code(), 0x0035U);
         CHECK_EQ(node.esc.al_status_code(), sim::al_status::kDcInvalidSyncCycleTime);
     }
+}
+
+TEST_CASE("FMMU overlap is legal and uses the lowest matching FMMU per direction") {
+    auto esi_res = esi::parse_esi_file("devices/esi/lexium18me_reference.xml");
+    REQUIRE(esi_res.ok);
+    auto sii = sii::SiiCompiler::compile(esi_res.file.devices[0]);
+    REQUIRE(!sii.empty());
+    sim::VirtualStepClock clock(1'000'000ULL);
+    sim::TopologyGraph bus(clock);
+    auto& node = bus.add_slave("s", nullptr, esi_res.file.devices[0], sii);
+    sim::LockstepTransport tr([&](std::span<uint8_t> f) { bus.process_frame(f); });
+    sim::MiniMaster master(tr);
+    REQUIRE(master.assign_station_addresses(1, 0x1001U));
+    REQUIRE(master.request_al_state(0x1001U, sim::AlState::PreOp));
+
+    auto entry = [](uint32_t logical, uint16_t physical, uint8_t type) {
+        sim::FmmuEntry f{};
+        f.logical_start_addr = logical;
+        f.length = 4U;
+        f.logical_start_bit = 0U;
+        f.logical_stop_bit = 7U;
+        f.physical_start_addr = physical;
+        f.physical_start_bit = 0U;
+        f.type = type;
+        f.activate = 1U;
+        return f;
+    };
+    CHECK(master.configure_fmmu(0x1001U, 0U, entry(0U, 0x1200U, 0x01U)));
+    CHECK(master.configure_fmmu(0x1001U, 1U, entry(0U, 0x1300U, 0x01U)));
+    CHECK(master.configure_fmmu(0x1001U, 2U, entry(4U, 0x1200U, 0x02U)));
+    CHECK(master.configure_fmmu(0x1001U, 3U, entry(4U, 0x1300U, 0x02U)));
+    CHECK(master.configure_fmmu(0x1001U, 4U, entry(8U, 0x1500U, 0x01U)));
+    CHECK(master.configure_fmmu(0x1001U, 5U, entry(8U, 0x1400U, 0x02U)));
+    CHECK(master.configure_fmmu(0x1001U, 6U, entry(12U, 0x1200U, 0x00U)));
+    std::array<uint8_t, 4> low_read{0xA1U, 0xA2U, 0xA3U, 0xA4U};
+    std::array<uint8_t, 4> high_read{0xB1U, 0xB2U, 0xB3U, 0xB4U};
+    std::array<uint8_t, 4> comp_read{0xC1U, 0xC2U, 0xC3U, 0xC4U};
+    CHECK_EQ(*master.fpwr(0x1001U, 0x1200U, low_read), 1U);
+    CHECK_EQ(*master.fpwr(0x1001U, 0x1300U, high_read), 1U);
+    CHECK_EQ(*master.fpwr(0x1001U, 0x1500U, comp_read), 1U);
+    REQUIRE(master.request_al_state(0x1001U, sim::AlState::SafeOp));
+
+    std::array<uint8_t, 4> out{};
+    CHECK_EQ(*master.lrd(0U, out), 1U);
+    CHECK(out == low_read);
+
+    std::array<uint8_t, 4> write_data{0x11U, 0x22U, 0x33U, 0x44U};
+    CHECK_EQ(*master.lwr(4U, write_data), 1U);
+    CHECK_EQ(node.esc.read_u8(0x1200U), 0x11U);
+    CHECK_EQ(node.esc.read_u32(0x1300U), 0xB4B3B2B1U);
+
+    std::array<uint8_t, 4> read_write{0x51U, 0x52U, 0x53U, 0x54U};
+    CHECK_EQ(*master.lrw(8U, read_write), 3U);  // read (+1) and write (+2)
+    CHECK(read_write == comp_read);
+    CHECK_EQ(node.esc.read_u8(0x1400U), 0x51U);
+    CHECK_EQ(node.esc.read_u32(0x1500U), 0xC4C3C2C1U);
 }
 
 TEST_CASE("PREOP active FMMU is validated before logical datagrams") {
@@ -926,7 +1007,8 @@ TEST_CASE("FreeRun PD event is fixed at SM2 write time across same-frame DC acti
 
     clock.advance_ns(5'000'000ULL);
     proto::FrameBuilder first;
-    std::array<uint8_t, 4> pdo{0x11U, 0x22U, 0x33U, 0x44U};
+    std::array<uint8_t, 8> pdo{0x11U, 0x22U, 0x33U, 0x44U,
+                               0x55U, 0x66U, 0x77U, 0x88U};
     std::array<uint8_t, 8> start{};
     proto::write_u64_le(start.data(), 20'000'000ULL);
     std::array<uint8_t, 4> cycle{};
@@ -1485,6 +1567,58 @@ TEST_CASE("load_sii_image reports whether the candidate SII layout was applied")
     sim::EscCore good;
     CHECK(good.load_sii_image(sii));
     CHECK(good.sii_apply_ok());
+}
+
+TEST_CASE("DC special writes: 0900 FPWR latch, 0910 direct time, 0990/0984 mirrors") {
+    sim::VirtualStepClock clock(1'000'000ULL);
+    sim::TopologyGraph bus(clock);
+    auto& node = bus.add_slave("s", nullptr);
+    sim::LockstepTransport tr([&](std::span<uint8_t> f) { bus.process_frame(f); });
+    sim::MiniMaster master(tr);
+    REQUIRE(master.assign_station_addresses(1, 0x1001U));
+
+    std::array<uint8_t, 4> latch{};
+    auto w = master.fpwr(0x1001U, 0x0900U, latch);
+    REQUIRE(w.has_value());
+    CHECK_EQ(*w, 1U);
+    const uint32_t t1 = node.esc.dc_state().rx_time_port[0];
+    CHECK(t1 != 0U);
+    clock.advance_ns(2'000'000ULL);
+    w = master.fpwr(0x1001U, 0x0900U, latch);
+    REQUIRE(w.has_value());
+    CHECK_EQ(*w, 1U);
+    CHECK(node.esc.dc_state().rx_time_port[0] > t1);
+    auto aw = master.apwr(0U, 0x0900U, latch);
+    REQUIRE(aw.has_value());
+    CHECK_EQ(*aw, 1U);
+
+    const uint64_t requested = node.esc.dc_state().system_time_ns() + 123'456'789ULL;
+    std::array<uint8_t, 8> time_bytes{};
+    proto::write_u64_le(time_bytes.data(), requested);
+    w = master.fpwr(0x1001U, 0x0910U, time_bytes);
+    REQUIRE(w.has_value());
+    CHECK_EQ(*w, 1U);
+    CHECK_EQ(node.esc.dc_state().system_time_ns(), requested);
+
+    const uint64_t start = requested + 10'000'000ULL;
+    std::array<uint8_t, 8> start_bytes{};
+    proto::write_u64_le(start_bytes.data(), start);
+    std::array<uint8_t, 4> cyc{};
+    proto::write_u32_le(cyc.data(), 1'000'000U);
+    const std::array<uint8_t, 1> activate{0x03U};
+    REQUIRE(master.fpwr(0x1001U, 0x0990U, start_bytes).value_or(0) == 1U);
+    REQUIRE(master.fpwr(0x1001U, 0x09A0U, cyc).value_or(0) == 1U);
+    REQUIRE(master.fpwr(0x1001U, 0x0981U, activate).value_or(0) == 1U);
+    CHECK_EQ(node.esc.read_u64(0x0990U), start);
+    CHECK((node.esc.read_u8(0x0984U) & 0x01U) != 0U);
+    // The last processed frame was stamped at root-arrival = clock + 300 ns;
+    // advance by that same bus offset plus the remaining wall delta to reach
+    // the programmed system-time instant exactly.
+    clock.advance_ns(start - node.esc.dc_state().system_time_ns() + 300ULL);
+    bus.step_now();
+    CHECK_EQ(node.esc.dc_state().sync0_count, 1U);
+    CHECK_EQ(node.esc.read_u64(0x0990U), start + 1'000'000ULL);
+    CHECK((node.esc.read_u8(0x0984U) & 0x01U) == 0U);
 }
 
 int main() {

@@ -500,7 +500,15 @@ bool TopologyGraph::process_frame(std::span<uint8_t> eth_frame) {
 
     bool has_bwr_0900 = false;
     view->for_each_datagram([&](proto::DatagramView& dg) {
-        if (dg.cmd() == proto::Command::BWR && dg.ado() == 0x0900U) {
+        const auto& data = dg.data();
+        if (data.empty()) return;
+        const auto cmd = dg.cmd();
+        const bool is_write = cmd == proto::Command::APWR || cmd == proto::Command::FPWR ||
+                              cmd == proto::Command::BWR || cmd == proto::Command::APRW ||
+                              cmd == proto::Command::FPRW || cmd == proto::Command::BRW ||
+                              cmd == proto::Command::ARMW || cmd == proto::Command::FRMW;
+        if (is_write && dg.ado() < 0x0904U &&
+            static_cast<uint64_t>(dg.ado()) + data.size() > 0x0900U) {
             has_bwr_0900 = true;
         }
     });

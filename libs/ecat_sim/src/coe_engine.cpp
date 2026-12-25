@@ -144,7 +144,7 @@ void CoeObjectDict::load_esi_device(const esi::EsiDevice& device) {
                                                  obj.default_data.empty() ? obj.default_string : obj.default_data);
             add_entry(obj.index, 0U, obj.name, object_type,
                       static_cast<uint16_t>(std::min<uint32_t>(obj.bit_size, 0xFFFFU)),
-                      pdo_access(obj.index, esi_access_to_od(obj.access, {})), bytes,
+                      pdo_access(obj.index, esi_access_to_od(obj.access, obj.access_restriction)), bytes,
                       contains_mapping(obj.pdo_mapping, 'R'),
                       contains_mapping(obj.pdo_mapping, 'T'));
             continue;
@@ -153,11 +153,13 @@ void CoeObjectDict::load_esi_device(const esi::EsiDevice& device) {
         for (const auto& sub : obj.sub_items) {
             const uint16_t type = esi_type_to_coe(sub.type, sub.bit_size);
             const auto bytes = esi_default_bytes(sub.bit_size, type, sub.default_data);
+            const std::string& access_text = sub.access.empty() ? obj.access : sub.access;
+            const std::string& restriction_text =
+                sub.access_restriction.empty() ? obj.access_restriction : sub.access_restriction;
             add_entry(obj.index, sub.sub_idx, sub.name, type,
                       static_cast<uint16_t>(std::min<uint32_t>(sub.bit_size, 0xFFFFU)),
                       pdo_access(obj.index,
-                                 esi_access_to_od(sub.access.empty() ? obj.access : sub.access,
-                                                  sub.access_restriction)),
+                                 esi_access_to_od(access_text, restriction_text)),
                       bytes,
                       contains_mapping(sub.pdo_mapping.empty() ? obj.pdo_mapping : sub.pdo_mapping, 'R'),
                       contains_mapping(sub.pdo_mapping.empty() ? obj.pdo_mapping : sub.pdo_mapping, 'T'));
@@ -1182,7 +1184,7 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
         const uint8_t n = static_cast<uint8_t>((cmd_byte >> 1U) & 0x07U);
         const bool is_last = (cmd_byte & 0x01U) != 0U;
 
-        if (sdo.size() != 8U) {
+        if (sdo.size() < 2U) {
             seg_.active = false;
             send_sdo_abort(seg_.index, seg_.sub_index,
                            sdo_abort::kDataTypeLengthMismatch, send_reply);
@@ -1195,11 +1197,35 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
             return;
         }
 
-        // n indicates unused bytes in the fixed 7-byte SDO segment data field.
-        const std::size_t valid_bytes = 7U - n;
-        if (!is_last && valid_bytes != 7U) {
+        // CoE SDO segments are not limited to the seven CANopen data bytes:
+        // the mailbox frame length determines how many bytes this segment
+        // carries.  `n` is the unused-byte count in the minimum 7-byte data
+        // field (a padded 8-byte SDO body) and is not meaningful for a larger
+        // CoE segment.  Standard masters such as SOEM use this larger framing
+        // (maxdata = mbx_l - 0x10 initially, then +7 per segment).
+        const std::size_t wire_bytes = sdo.size() - 1U;
+        std::size_t valid_bytes = wire_bytes;
+        if (wire_bytes == 7U) {
+            valid_bytes = 7U - std::min<std::size_t>(n, 7U);
+        } else if (wire_bytes > 7U) {
+            if (n != 0U) {
+                seg_.active = false;
+                send_sdo_abort(seg_.index, seg_.sub_index,
+                               sdo_abort::kCommandSpecifierInvalid, send_reply);
+                return;
+            }
+        } else if (!is_last) {
+            // A non-final short segment has no place to advertise its length;
+            // only a final short segment may omit the CANopen padding.
             seg_.active = false;
-            send_sdo_abort(seg_.index, seg_.sub_index, sdo_abort::kCommandSpecifierInvalid, send_reply);
+            send_sdo_abort(seg_.index, seg_.sub_index,
+                           sdo_abort::kCommandSpecifierInvalid, send_reply);
+            return;
+        }
+        if (!is_last && (valid_bytes == 0U || (wire_bytes == 7U && n != 0U))) {
+            seg_.active = false;
+            send_sdo_abort(seg_.index, seg_.sub_index,
+                           sdo_abort::kCommandSpecifierInvalid, send_reply);
             return;
         }
         if (seg_.buffer.size() + valid_bytes > kMaxSegmentedSdoBytes) {
@@ -1346,21 +1372,23 @@ void CoeEngine::handle_sdo_request(std::span<const uint8_t> sdo, const SendReply
             return;
         }
 
-        // CiA 301 / ETG.1000.6 SDO segment data field is always exactly seven
-        // bytes; n is the number (0..7) of unused bytes in the final segment.
-        // A mailbox larger than 16 bytes must not enlarge the SDO segment.
-        const std::size_t max_seg = 7U;
-        if (effective_mailbox_bytes() < 16U) {
+        // CoE fits more than the seven classic CANopen bytes in a mailbox
+        // frame.  The mailbox length determines the segment payload; `n` and
+        // the 7-byte padding are only used for a short final segment.  SOEM
+        // computes the received segment size from the mailbox length, so this
+        // uses the same (larger) framing that standard masters expect.
+        const uint16_t mbx_cap = effective_mailbox_bytes();
+        if (mbx_cap < 16U) {
             seg_.active = false;
             send_sdo_abort(seg_.index, seg_.sub_index, sdo_abort::kGeneralError, send_reply);
             return;
         }
+        const std::size_t max_seg = static_cast<std::size_t>(mbx_cap) - 9U;
         const std::size_t remaining = seg_.buffer.size() - seg_.offset;
         const std::size_t chunk = std::min(remaining, max_seg);
         const bool is_last = (seg_.offset + chunk >= seg_.buffer.size());
-
-        const std::size_t wire_data_len = 7U;
         const uint8_t n = (chunk < 7U) ? static_cast<uint8_t>(7U - chunk) : 0U;
+        const std::size_t wire_data_len = std::max<std::size_t>(chunk, 7U);
 
         std::vector<uint8_t> resp;
         resp.reserve(3U + wire_data_len);

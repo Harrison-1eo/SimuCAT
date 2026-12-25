@@ -34,6 +34,21 @@ struct TestRig {
     }
 };
 
+bool set_sm_length(sim::MiniMaster& master, uint16_t station, uint16_t base,
+                   uint16_t length) {
+    // ET1100: Start/Length/Control are writable only while the SM is disabled.
+    std::array<uint8_t, 1> off{0U};
+    auto w = master.fpwr(station, static_cast<uint16_t>(base + 6U), off);
+    if (!w || *w != 1U) return false;
+    std::array<uint8_t, 2> len{};
+    proto::write_u16_le(len.data(), length);
+    w = master.fpwr(station, static_cast<uint16_t>(base + 2U), len);
+    if (!w || *w != 1U) return false;
+    std::array<uint8_t, 1> on{1U};
+    w = master.fpwr(station, static_cast<uint16_t>(base + 6U), on);
+    return w && *w == 1U;
+}
+
 }  // namespace
 
 TEST_CASE("CoE SDO Expedited Upload, Download, and Standard Abort Codes") {
@@ -85,8 +100,8 @@ TEST_CASE("CoE SDO Segmented Upload and Download across small mailbox with toggl
     // Dynamic SM1 resize via FPWR 0x080A automatically updates CoeEngine live mailbox capacity (no manual setter needed!)
     std::array<uint8_t, 2> sz24{};
     proto::write_u16_le(sz24.data(), 24U);
-    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x0802U, sz24), 1U);  // SM0 length = 24
-    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x080AU, sz24), 1U);  // SM1 length = 24
+    CHECK(set_sm_length(*rig.master, 0x1001U, 0x0800U, 24U));  // SM0 length = 24
+    CHECK(set_sm_length(*rig.master, 0x1001U, 0x0808U, 24U));  // SM1 length = 24
 
     // Segmented Upload (40 bytes across >2 segments)
     auto up = rig.master->sdo_upload(0x1001U, 0x2000U, 0U, false, 0x1000U, 24U, 0x1400U, 24U);
@@ -191,7 +206,7 @@ TEST_CASE("CoE SDO Information Service: OD List (multi-fragment), Object Desc, E
     // Force multi-fragment OD List by dynamically resizing SM1 (0x080A) to 32 bytes!
     std::array<uint8_t, 2> sz32{};
     proto::write_u16_le(sz32.data(), 32U);
-    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x080AU, sz32), 1U);
+    CHECK(set_sm_length(*rig.master, 0x1001U, 0x0808U, 32U));
     auto all_objs = rig.master->sdo_info_od_list(0x1001U, 1U, 0x1000U, 256U, 0x1400U, 32U);
     CHECK(all_objs.size() >= 20U);
     CHECK(std::find(all_objs.begin(), all_objs.end(), 0x6040U) != all_objs.end());
@@ -200,7 +215,7 @@ TEST_CASE("CoE SDO Information Service: OD List (multi-fragment), Object Desc, E
     // Restore 128-byte SM1 & query Object / Entry descriptions
     std::array<uint8_t, 2> sz128{};
     proto::write_u16_le(sz128.data(), 128U);
-    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x080AU, sz128), 1U);
+    CHECK(set_sm_length(*rig.master, 0x1001U, 0x0808U, 128U));
     auto odesc = rig.master->sdo_info_obj_desc(0x1001U, 0x1018U);
     REQUIRE(odesc.ok);
     CHECK_EQ(odesc.index, 0x1018U);

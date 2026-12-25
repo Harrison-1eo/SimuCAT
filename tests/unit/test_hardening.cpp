@@ -110,7 +110,7 @@ TEST_CASE("SII validation rejects CRC, structure and size abuse") {
     CHECK(!many_result.ok);
 }
 
-TEST_CASE("AL no-state-change write does not raise an error and SII Reload uses 0300h") {
+TEST_CASE("AL no-state-change write does not raise an error and SII Reload uses 0400h") {
     auto esi_res = esi::parse_esi_file("devices/esi/lexium18me_reference.xml");
     REQUIRE(esi_res.ok);
     auto sii = sii::SiiCompiler::compile(esi_res.file.devices[0]);
@@ -135,15 +135,25 @@ TEST_CASE("AL no-state-change write does not raise an error and SII Reload uses 
     REQUIRE(code.has_value());
     CHECK_EQ(*code, sim::al_status::kNoError);
 
+    // 0x0300 is the reserved command value (ET1100 Table 65), not Reload.  It
+    // must be rejected (error bit set) without applying the EEPROM image.
+    const std::array<uint8_t, 2> reserved_cmd = {0x00U, 0x03U};
+    CHECK_EQ(*master.fpwr(0x1001U, 0x0502U, reserved_cmd), 1U);
+    std::array<uint8_t, 2> reserved_ctrl{};
+    CHECK_EQ(*master.fprd(0x1001U, 0x0502U, reserved_ctrl), 1U);
+    CHECK((proto::read_u16_le(reserved_ctrl.data()) & 0x0800U) != 0U);
+    CHECK(bus.slave(0).esc.sii_apply_ok());
+
     // Modify alias in the EEPROM without updating its CRC, then issue the
-    // standard SII Reload command (0x0300).  It must report the checksum bit.
+    // standard SII Reload command (ET1100 Table 65: 0x0400).  It must report
+    // the checksum bit.
     const std::array<uint8_t, 2> alias = {0x34U, 0x12U};
     CHECK_EQ(*master.fpwr(0x1001U, 0x0508U, alias), 1U);
     std::array<uint8_t, 6> write_cmd{};
     proto::write_u16_le(write_cmd.data(), 0x0201U);
     proto::write_u32_le(write_cmd.data() + 2U, 4U);
     CHECK_EQ(*master.fpwr(0x1001U, 0x0502U, write_cmd), 1U);
-    const std::array<uint8_t, 2> reload = {0x00U, 0x03U};
+    const std::array<uint8_t, 2> reload = {0x00U, 0x04U};
     CHECK_EQ(*master.fpwr(0x1001U, 0x0502U, reload), 1U);
     std::array<uint8_t, 2> ctrl{};
     CHECK_EQ(*master.fprd(0x1001U, 0x0502U, ctrl), 1U);

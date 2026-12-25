@@ -89,6 +89,9 @@ struct ServoRig {
                           std::span<const uint8_t>(rx.data(), rx.size()),
                           std::span<uint8_t>(tx.data(), tx.size())};
         servo->on_init(ctx);
+        // Most legacy cases exercise 60FE output shaping; explicitly grant
+        // the manual's C04.59 gate.  The gate itself has dedicated tests.
+        od.set_u16(0x2004U, 0x5AU, 2U);
         servo->on_al_state_change(AlState::SafeOp, AlState::Op);
     }
 
@@ -165,6 +168,20 @@ std::vector<uint8_t> normal_download_payload(uint16_t index, uint8_t sub,
     proto::write_u32_le(out.data() + off, static_cast<uint32_t>(data.size()));
     out.insert(out.end(), data.begin(), data.end());
     return out;
+}
+
+bool set_sm_length(MiniMaster& master, uint16_t station, uint16_t base,
+                   uint16_t length) {
+    std::array<uint8_t, 1> off{0U};
+    auto w = master.fpwr(station, static_cast<uint16_t>(base + 6U), off);
+    if (!w || *w != 1U) return false;
+    std::array<uint8_t, 2> len{};
+    proto::write_u16_le(len.data(), length);
+    w = master.fpwr(station, static_cast<uint16_t>(base + 2U), len);
+    if (!w || *w != 1U) return false;
+    std::array<uint8_t, 1> on{1U};
+    w = master.fpwr(station, static_cast<uint16_t>(base + 6U), on);
+    return w && *w == 1U;
 }
 
 std::vector<uint8_t> info_payload(uint8_t opcode, uint16_t index, uint8_t sub,
@@ -314,7 +331,7 @@ TEST_CASE("R1/R2: CA VAR access/padding parity and sparse-record CA rejection") 
     // Sparse/bit-packed official records have no byte-exact CA layout in this
     // model; both directions must abort 06040043 instead of returning a
     // plausible but wrong-length blob.
-    for (const uint16_t idx : std::array<uint16_t, 3>{0x1C32U, 0x1C33U, 0x2013U}) {
+    for (const uint16_t idx : std::array<uint16_t, 2>{0x1C32U, 0x1C33U}) {
         auto up = rig.master->sdo_upload(0x1001U, idx, 0U, true);
         CHECK(!up.ok);
         CHECK_EQ(up.abort_code, sdo_abort::kGeneralParamIncompat);
@@ -326,13 +343,20 @@ TEST_CASE("R1/R2: CA VAR access/padding parity and sparse-record CA rejection") 
         CHECK(!down.ok);
         CHECK_EQ(down.abort_code, sdo_abort::kGeneralParamIncompat);
     }
+    // 2013h is now a complete dense 0..19 record, so Complete Access is valid
+    // and sub0 must match the actual subitem count.
+    auto ca2013 = rig.master->sdo_upload(0x1001U, 0x2013U, 0U, true);
+    REQUIRE(ca2013.ok);
+    CHECK_EQ(ca2013.data.size(), 40U);  // 2-byte padded sub0 + 19 x U16
+    CHECK_EQ(ca2013.data[0], 19U);
+    CHECK_EQ(ca2013.data[1], 0U);
+    auto norm2013 = rig.master->sdo_upload(0x1001U, 0x2013U, 6U);
+    REQUIRE(norm2013.ok);
+    CHECK_EQ(norm2013.data.size(), 2U);
     // Normal single-subindex access remains usable on those records.
     auto norm = rig.master->sdo_upload(0x1001U, 0x1C32U, 2U);
     REQUIRE(norm.ok);
     CHECK_EQ(norm.data.size(), 4U);
-    auto norm2013 = rig.master->sdo_upload(0x1001U, 0x2013U, 6U);
-    REQUIRE(norm2013.ok);
-    CHECK_EQ(norm2013.data.size(), 2U);
 }
 
 TEST_CASE("C: CSP acceleration uses config * 6091 gear; 60C5/6 stay profile-only; torque limits clamp proxy") {
@@ -479,7 +503,7 @@ TEST_CASE("E: SDO Info ObjDesc/EntryDesc fragments, type-0 counts, and error cha
 
     std::array<uint8_t, 2> sz32{};
     proto::write_u16_le(sz32.data(), 32U);
-    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x080AU, sz32), 1U);
+    CHECK(set_sm_length(*rig.master, 0x1001U, 0x0808U, 32U));
 
     auto odesc = rig.master->sdo_info_obj_desc(0x1001U, 0x2400U, 0x1000U, 256U, 0x1400U, 32U);
     REQUIRE(odesc.ok);
@@ -495,7 +519,7 @@ TEST_CASE("E: SDO Info ObjDesc/EntryDesc fragments, type-0 counts, and error cha
 
     std::array<uint8_t, 2> sz256{};
     proto::write_u16_le(sz256.data(), 256U);
-    CHECK_EQ(*rig.master->fpwr(0x1001U, 0x080AU, sz256), 1U);
+    CHECK(set_sm_length(*rig.master, 0x1001U, 0x0808U, 256U));
 
     auto counts = rig.master->sdo_info_object_counts(0x1001U);
     REQUIRE(counts.ok);
@@ -813,7 +837,7 @@ TEST_CASE("H2: 60FE physical outputs apply the 60FE:2 mask and read back logical
     CHECK_EQ(h.servo->digital_outputs(), 0x00020000U);
 }
 
-TEST_CASE("H3: 605A option 6 holds, 2 completes; 605E negative holds, 2 completes; manual ranges") {
+TEST_CASE("H3: 605A option 6 holds, 2 completes; 605E negative winds down to Fault; manual ranges") {
     auto make_moving = [](Cia402ServoConfig& cfg) {
         cfg = free_motion_config();
         cfg.max_velocity_cps = 1'000'000.0;
@@ -852,13 +876,18 @@ TEST_CASE("H3: 605A option 6 holds, 2 completes; 605E negative holds, 2 complete
         h.enable();
         h.step_raw(0x000FU, 5'000'000);
         h.step_raw(0x000FU, 5'000'000);
-        h.od.set_i16(0x605EU, 0U, -3);  // manual: 6085 ramp, hold DB state
+        h.od.set_i16(0x605EU, 0U, -3);  // manual: 6085 ramp, hold DB during stop
         h.servo->inject_fault(cia402_err::kExternalFault);
-        for (int i = 0; i < 100; ++i) h.step_raw(0x000FU, 5'000'000);
-        CHECK(h.servo->pds_state() == Cia402State::FaultReactionActive);
+        for (int i = 0; i < 100 && h.servo->pds_state() != Cia402State::Fault; ++i) {
+            h.step_raw(0x000FU, 5'000'000);
+        }
+        // "Hold DB" is the power-stage state during the fault reaction.  Once
+        // the axis has stopped, the PDS is Fault (6041h low nibble 0x8), not a
+        // permanently held FaultReactionActive state (0xF).
+        CHECK(h.servo->pds_state() == Cia402State::Fault);
+        CHECK_EQ(h.servo->statusword() & 0x000FU, 0x0008U);
         CHECK_EQ(h.servo->actual_velocity(), 0);
 
-        // Fault reset edge exits the held fault-reaction state.
         h.step_raw(0x0000U, 0);
         h.step_raw(0x0080U, 0);
         CHECK(h.servo->pds_state() == Cia402State::SwitchOnDisabled);
@@ -988,45 +1017,34 @@ TEST_CASE("I: invalid 607D writes abort with 06090030, cycle time follows topolo
     CHECK_EQ(loader_bus.slave(0).od.get_u32(0x1C33U, 2U), 2'000'000U);
 }
 
-TEST_CASE("R3: 607D min==max is legal and does not fault the cycle") {
+TEST_CASE("R3: 607D requires min < max (manual Er84.1 equals invalid)") {
     Rig rig;
     auto& od = rig.od();
     std::array<uint8_t, 4> value{};
     proto::write_i32_le(value.data(), 5000);
-    auto min_dl = rig.master->sdo_download(0x1001U, 0x607DU, 1U, value);
-    REQUIRE(min_dl.ok);
     auto max_dl = rig.master->sdo_download(0x1001U, 0x607DU, 2U, value);
     REQUIRE(max_dl.ok);
-    CHECK_EQ(od.get_i32(0x607DU, 1U), 5000);
     CHECK_EQ(od.get_i32(0x607DU, 2U), 5000);
+    proto::write_i32_le(value.data(), 5000);
+    auto equal_dl = rig.master->sdo_download(0x1001U, 0x607DU, 1U, value);
+    CHECK(!equal_dl.ok);
+    CHECK_EQ(equal_dl.abort_code, sdo_abort::kValueRangeExceeded);
+    CHECK(od.get_i32(0x607DU, 1U) < 5000);
 
     std::vector<uint8_t> ca_equal(10U, 0U);
     ca_equal[0] = 2U;
     proto::write_i32_le(ca_equal.data() + 2U, 7000);
     proto::write_i32_le(ca_equal.data() + 6U, 7000);
-    auto ca_ok = rig.master->sdo_download(0x1001U, 0x607DU, 0U, ca_equal, true);
-    REQUIRE(ca_ok.ok);
-    CHECK_EQ(od.get_i32(0x607DU, 1U), 7000);
-    CHECK_EQ(od.get_i32(0x607DU, 2U), 7000);
+    auto ca_reject = rig.master->sdo_download(0x1001U, 0x607DU, 0U, ca_equal, true);
+    CHECK(!ca_reject.ok);
+    CHECK_EQ(ca_reject.abort_code, sdo_abort::kValueRangeExceeded);
+    CHECK_EQ(od.get_i32(0x607DU, 2U), 5000);
 
-    // min > max is still rejected and rolled back.
+    // min > max is also rejected and rolled back.
     proto::write_i32_le(value.data(), 8000);
     auto bad = rig.master->sdo_download(0x1001U, 0x607DU, 1U, value);
     CHECK(!bad.ok);
     CHECK_EQ(bad.abort_code, sdo_abort::kValueRangeExceeded);
-    CHECK_EQ(od.get_i32(0x607DU, 1U), 7000);
-
-    // Equal limits are a valid zero-width window: cycle must clamp, not fault.
-    Cia402ServoConfig cfg = free_motion_config();
-    cfg.enable_soft_limits = true;
-    cfg.soft_limit_min = 1000;
-    cfg.soft_limit_max = 1000;
-    ServoRig h(cfg);
-    h.enable();
-    h.step_raw(0x000FU, 100'000);
-    CHECK_EQ(h.servo->error_code(), 0U);
-    CHECK(h.servo->pds_state() == Cia402State::OperationEnabled);
-    CHECK_NEAR(h.servo->actual_position(), 1000.0, 100.0);
 }
 
 TEST_CASE("R6: PDO write of 607D validates the whole object atomically and latches 06090030") {
@@ -1540,6 +1558,161 @@ TEST_CASE("F4: MiniMaster rejects mismatched SDO response index/sub/abort and co
     rig.master->reset_mailbox_counters();
     auto after_reset = rig.master->sdo_upload(0x1001U, 0x1001U, 0U);
     REQUIRE(after_reset.ok);
+}
+
+TEST_CASE("K: CoE segments use mailbox-sized payloads and round-trip through SOEM-style framing") {
+    // Direct server boundary: a >7-byte non-final segment must be accepted.
+    // 80-byte object, initial SDO inline 8 bytes, then 60 bytes (non-last),
+    // then the remaining 12 bytes (last).
+    CoeObjectDict od;
+    std::vector<uint8_t> value(80U);
+    for (std::size_t i = 0U; i < value.size(); ++i) value[i] = static_cast<uint8_t>(i * 3U + 1U);
+    od.add_string(0x2000U, 0U, "Long segmented target",
+                  std::string(value.begin(), value.end()), OdAccess::RW);
+    CoeEngine engine(od, 128U);
+    CapturedReplies captured;
+    MailboxHeader hdr{};
+    std::vector<uint8_t> init{0x00U, 0x20U, 0x21U, 0x00U, 0x20U, 0x00U};
+    uint8_t size_le[4]{};
+    proto::write_u32_le(size_le, static_cast<uint32_t>(value.size()));
+    init.insert(init.end(), size_le, size_le + 4U);
+    init.insert(init.end(), value.begin(), value.begin() + 8);
+    engine.on_mailbox_message(hdr, init, captured.callback());
+    REQUIRE(captured.replies.size() == 1U);
+    CHECK_EQ(captured.replies[0][2] >> 5U, 3U);
+
+    std::vector<uint8_t> seg{0x00U, 0x20U, 0x00U};  // SCS=0, toggle=0, n=0, c=0
+    seg.insert(seg.end(), value.begin() + 8, value.begin() + 68);
+    captured.replies.clear();
+    engine.on_mailbox_message(hdr, seg, captured.callback());
+    REQUIRE(captured.replies.size() == 1U);
+    CHECK_EQ(captured.replies[0][2] >> 5U, 1U);
+    CHECK_EQ(captured.replies[0][2], 0x20U);
+
+    std::vector<uint8_t> last{0x00U, 0x20U, 0x11U};  // toggle=1, n=0, c=1
+    last.insert(last.end(), value.begin() + 68, value.end());
+    captured.replies.clear();
+    engine.on_mailbox_message(hdr, last, captured.callback());
+    REQUIRE(captured.replies.size() == 1U);
+    CHECK_EQ(captured.replies[0][2] >> 5U, 1U);
+    const auto* ent = od.find_entry(0x2000U, 0U);
+    REQUIRE(ent != nullptr);
+    CHECK(ent->data == value);
+
+    // Server upload path: first chunk 112 bytes for a 128-byte mailbox; the
+    // next CoE segment can carry up to 119 bytes, so 200 bytes fit in one
+    // non-minimal segment.  A 24-byte mailbox still works via 7-byte padding.
+    od.add_string(0x2001U, 0U, "Long upload source",
+                  std::string(300U, 'Q'), OdAccess::RO);
+    auto req = sdo_payload(0x40U, 0x2001U, 0U, {0U, 0U, 0U, 0U});
+    captured.replies.clear();
+    engine.on_mailbox_message(hdr, req, captured.callback());
+    REQUIRE(captured.replies.size() == 1U);
+    CHECK_EQ(captured.replies[0][2] >> 5U, 2U);
+    std::vector<uint8_t> collected;
+    const auto& first_upload = captured.replies[0];
+    collected.insert(collected.end(), first_upload.begin() + 10, first_upload.end());
+    auto upload_seg = [&](uint8_t toggle) {
+        auto q = sdo_payload(static_cast<uint8_t>(0x60U | (toggle << 4U)), 0x2001U, 0U);
+        captured.replies.clear();
+        engine.on_mailbox_message(hdr, q, captured.callback());
+        CHECK_EQ(captured.replies.size(), 1U);
+        if (!captured.replies.empty() && captured.replies[0].size() >= 3U) {
+            const auto& r = captured.replies[0];
+            collected.insert(collected.end(), r.begin() + 3, r.end());
+        }
+    };
+    upload_seg(0U);
+    REQUIRE(captured.replies.size() == 1U);
+    CHECK_EQ(captured.replies[0][2] & 0x01U, 0U);
+    upload_seg(1U);
+    REQUIRE(captured.replies.size() == 1U);
+    CHECK_EQ(captured.replies[0][2] & 0x01U, 1U);
+    CHECK_EQ(collected.size(), 300U);
+    CHECK(collected == std::vector<uint8_t>(300U, 'Q'));
+
+    // End-to-end MiniMaster path with the 256-byte reference mailbox.
+    Rig rig;
+    std::vector<uint8_t> long_value(400U);
+    for (std::size_t i = 0; i < long_value.size(); ++i) long_value[i] = static_cast<uint8_t>(i);
+    rig.od().add_string(0x3000U, 0U, "MiniMaster long object",
+                        std::string(long_value.begin(), long_value.end()), OdAccess::RW);
+    auto dl = rig.master->sdo_download(0x1001U, 0x3000U, 0U, long_value);
+    REQUIRE(dl.ok);
+    const auto* got = rig.od().find_entry(0x3000U, 0U);
+    REQUIRE(got != nullptr);
+    CHECK(got->data == long_value);
+    auto ul = rig.master->sdo_upload(0x1001U, 0x3000U, 0U);
+    REQUIRE(ul.ok);
+    CHECK(ul.data == long_value);
+}
+
+TEST_CASE("L: manual-only CSP semantics: forced DO gate, DI4/5, 605C, feedback and zero normalization") {
+    // 6085=0 and 60C5/60C6=0 are forced to 1 after commit.
+    {
+        ServoRig h;
+        const std::array<uint8_t, 4> zero{};
+        auto* qd = h.od.find_entry(0x6085U, 0U);
+        REQUIRE(qd != nullptr && qd->on_write && qd->on_commit);
+        CHECK_EQ(qd->on_write(zero), 0U);
+        qd->on_commit(zero);
+        CHECK_EQ(h.od.get_u32(0x6085U, 0U), 1U);
+        for (const uint16_t idx : {uint16_t{0x60C5U}, uint16_t{0x60C6U}}) {
+            auto* e = h.od.find_entry(idx, 0U);
+            REQUIRE(e != nullptr && e->on_write && e->on_commit);
+            CHECK_EQ(e->on_write(zero), 0U);
+            e->on_commit(zero);
+            CHECK_EQ(h.od.get_u32(idx, 0U), 1U);
+        }
+    }
+
+    // 60FE is ignored until the manual C04.59 gate 2004:5A equals 2.
+    {
+        ServoRig h;
+        h.od.set_u16(0x2004U, 0x5AU, 0U);
+        h.od.set_u32(0x60FEU, 1U, 0x00070000U);
+        h.od.set_u32(0x60FEU, 2U, 0x00070000U);
+        h.step_no_pdo();
+        CHECK_EQ(h.servo->digital_outputs(), 0U);
+        h.od.set_u16(0x2004U, 0x5AU, 2U);
+        h.step_no_pdo();
+        CHECK_EQ(h.servo->digital_outputs(), 0x00070000U);
+    }
+
+    // DI4/DI5 levels are visible in 60FD bits 19/20 (not just internal state).
+    {
+        ServoRig h;
+        h.servo->set_digital_input_level(4U, true);
+        h.step_no_pdo();
+        CHECK((h.od.get_u32(0x60FDU, 0U) & (1U << 19U)) != 0U);
+        h.servo->set_digital_input_level(5U, true);
+        h.step_no_pdo();
+        CHECK((h.od.get_u32(0x60FDU, 0U) & (1U << 20U)) != 0U);
+    }
+
+    // 605C=-4 performs a ramp stop instead of an instantaneous disable.
+    {
+        Cia402ServoConfig cfg = free_motion_config();
+        ServoRig h(cfg);
+        h.enable();
+        h.step_raw(0x000FU, 5'000'000);
+        h.step_raw(0x000FU, 5'000'000);
+        h.od.set_i16(0x605CU, 0U, -4);
+        h.step_raw(0x0007U, 5'000'000);
+        CHECK(h.servo->actual_velocity() > 0);
+        CHECK(h.servo->pds_state() == Cia402State::OperationEnabled);
+    }
+
+    // 6062/6063/60FC/6074 are coherent demand/actual feedback objects.
+    {
+        ServoRig h;
+        h.enable();
+        h.step_raw(0x000FU, 25'000);
+        CHECK_EQ(h.od.get_i32(0x6062U, 0U), 25'000);
+        CHECK_EQ(h.od.get_i32(0x6063U, 0U), h.servo->actual_position());
+        CHECK_EQ(h.od.get_i32(0x60FCU, 0U), 25'000);
+        CHECK_EQ(h.od.get_i16(0x6074U, 0U), h.servo->torque_demand());
+    }
 }
 
 int main() {

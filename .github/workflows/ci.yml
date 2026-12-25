@@ -51,12 +51,17 @@ jobs:
           (cd build/linux-release && cpack -G TGZ)
           TGZ="$(find build/linux-release -maxdepth 1 -name 'simucat-*.tar.gz' -print -quit)"
           test -n "$TGZ"
-          tar -tzf "$TGZ" | grep -q '^simucat-.*/bin/simucat$'
-          tar -tzf "$TGZ" | grep -q 'devices/topologies/lexium18me_3axis_csp.yaml$'
-          tar -tzf "$TGZ" | grep -q 'include/simucat/proto/ecat_frame.hpp$'
-          tar -tzf "$TGZ" | grep -q 'README.md$'
-          tar -tzf "$TGZ" | grep -q 'LICENSE$'
-          tar -tzf "$TGZ" | grep -q 'hardware-verification.md$'
+          # Capture the listing once.  Piping tar into `grep -q` under
+          # `set -o pipefail` makes grep close the pipe early, so tar can
+          # fail with SIGPIPE (141) after the first successful match.
+          TGZ_LIST="$RUN_DIR/simucat-tgz.list"
+          tar -tzf "$TGZ" >"$TGZ_LIST"
+          grep -q '^simucat-.*/bin/simucat$' "$TGZ_LIST"
+          grep -q 'devices/topologies/lexium18me_3axis_csp.yaml$' "$TGZ_LIST"
+          grep -q 'include/simucat/proto/ecat_frame.hpp$' "$TGZ_LIST"
+          grep -q 'README.md$' "$TGZ_LIST"
+          grep -q 'LICENSE$' "$TGZ_LIST"
+          grep -q 'hardware-verification.md$' "$TGZ_LIST"
 
           UNPACK_DIR="$(mktemp -d)"
           tar -xzf "$TGZ" -C "$UNPACK_DIR"

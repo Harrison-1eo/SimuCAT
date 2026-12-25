@@ -143,6 +143,9 @@ TEST_CASE("Soft limits, virtual hardware limits (0x60FD), and Z-axis brake relea
     cfg.soft_limit_min = -100'000;
     cfg.soft_limit_max =  100'000;
     cfg.brake_release_ms = 50.0;
+    // This case covers the explicit legacy-clamping simulator mode; the
+    // manual-default alarm behavior is tested separately below.
+    cfg.fault_on_soft_limit = false;
     ServoHarness h(cfg);
     h.enable_drive(0);
 
@@ -164,11 +167,30 @@ TEST_CASE("Soft limits, virtual hardware limits (0x60FD), and Z-axis brake relea
     for (int i = 0; i < 20; ++i) h.step(0x000FU, 150'000);
     CHECK_NEAR(h.servo->actual_position(), 100'000, 1000);
 
-    // Inject positive hardware limit switch -> 0x60FD bit 1 set & moving further positive faults 0x7300
+    // Positive hardware limit switch -> 0x60FD bit 1 set, motion further in
+    // that direction is inhibited, and the manual's ALF2.0 warning (603F
+    // 0x5443 / 203F 0x0F20) is reported without a 0x7300 fault.
     h.servo->set_forced_hw_limits(false, true, false);
     h.step(0x000FU, 120'000);
     CHECK((h.servo->digital_inputs() & 0x02U) != 0U);
-    CHECK_EQ(h.servo->error_code(), sim::cia402_err::kHardwareLimit);
+    CHECK_EQ(h.servo->error_code(), 0U);
+    CHECK_EQ(h.servo->warning_code(), sim::cia402_err::kHardwareLimit);
+    CHECK((h.servo->statusword() & 0x0080U) != 0U);
+    CHECK_EQ(h.od.get_u16(0x603FU, 0U), sim::cia402_err::kHardwareLimit);
+    CHECK_EQ(h.od.get_u32(0x203FU, 0U), sim::cia402_err::kManufacturerPosTravelWarning);
+}
+
+TEST_CASE("Default soft-limit behavior alarms on actual-position overrun (BRU5135401_04 5.2.2)") {
+    sim::Cia402ServoConfig cfg;
+    cfg.soft_limit_min = -100'000;
+    cfg.soft_limit_max = 100'000;
+    ServoHarness h(cfg);
+    h.enable_drive(0);
+    for (int i = 0; i < 100; ++i) h.step(0x000FU, 180'000);
+    CHECK(h.servo->actual_position() > 100'000);
+    CHECK(h.servo->pds_state() == sim::Cia402State::FaultReactionActive ||
+          h.servo->pds_state() == sim::Cia402State::Fault);
+    CHECK_EQ(h.servo->error_code(), sim::cia402_err::kSoftLimitExceed);
 }
 
 TEST_CASE("CiA 402 regressions: soft-limit clamp no false 0x8611, extreme int32 jump UBSan, gear+limit scaling, brake engage") {
@@ -237,13 +259,18 @@ TEST_CASE("CiA 402 6502h CSP bit 7, 1C32/1C33 sync objects, 2013:6 C13.05, and 2
     CHECK_EQ(h.od.get_u16(0x1C33U, 1U), 2U);
     CHECK_EQ(h.od.get_u16(0x1C33U, 4U), 0x0004U);
     CHECK_EQ(h.od.get_u16(0x2013U, 6U), 1U);
-    CHECK_EQ(h.od.get_u16(0x203FU, 0U), 0U);
+    CHECK_EQ(h.od.get_u8(0x2013U, 0U), 19U);
+    CHECK(h.od.find_entry(0x2013U, 19U) != nullptr);
+    CHECK_EQ(h.od.find_entry(0x203FU, 0U)->data.size(), 4U);
+    CHECK_EQ(h.od.get_u32(0x203FU, 0U), 0U);
 
     auto* c1305 = h.od.find_entry(0x2013U, 6U);
     REQUIRE(c1305 != nullptr && c1305->on_write);
     const std::array<uint8_t, 2> sync2{2U, 0U};
+    const std::array<uint8_t, 2> vendor_sync{0U, 0U};
     const std::array<uint8_t, 2> invalid_sync{3U, 0U};
     CHECK_EQ(c1305->on_write(sync2), 0U);
+    CHECK_EQ(c1305->on_write(vendor_sync), 0U);  // 0 is legal vendor mode
     CHECK_EQ(c1305->on_write(invalid_sync), sim::sdo_abort::kValueRangeExceeded);
 
     // Fault code is mirrored into both 603Fh and 203Fh.
@@ -251,7 +278,10 @@ TEST_CASE("CiA 402 6502h CSP bit 7, 1C32/1C33 sync objects, 2013:6 C13.05, and 2
     h.servo->inject_fault(sim::cia402_err::kExternalFault);
     h.step(0x000FU, 0);
     CHECK_EQ(h.od.get_u16(0x603FU, 0U), sim::cia402_err::kExternalFault);
-    CHECK_EQ(h.od.get_u16(0x203FU, 0U), sim::cia402_err::kExternalFault);
+    CHECK_EQ(h.od.find_entry(0x203FU, 0U)->data.size(), 4U);  // UDINT, not 16-bit
+    // No manufacturer low-word mapping was specified for the generic injected
+    // external fault; keep 203F zero rather than mirroring 603F.
+    CHECK_EQ(h.od.get_u32(0x203FU, 0U), 0U);
 }
 
 int main() {

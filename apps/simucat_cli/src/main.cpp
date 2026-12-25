@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -54,11 +55,13 @@ std::atomic<int> g_signal_number{0};
 static_assert(std::atomic<bool>::is_always_lock_free, "Signal flag must be lock-free");
 static_assert(std::atomic<int>::is_always_lock_free, "Signal number must be lock-free");
 constexpr uint64_t kDefaultPcapMaxBytes = 256ULL * 1024ULL * 1024ULL;
+// Global PCAP header (24) + record header (16) + one minimum Ethernet frame.
+constexpr uint64_t kMinUsefulPcapQuotaBytes = 24ULL + 16ULL + 60ULL;
 
 // Reference demo acceptance is deliberately independent of any user-editable
 // following-error window.  A topology that relaxes its own safety thresholds
 // must not be able to make the demo pass without actually tracking.
-constexpr int64_t kDemoTrackingToleranceCounts = 131072;
+constexpr int64_t kDemoTrackingToleranceCounts = 65536;
 
 void handle_signal(int signal_number) {
     g_signal_number.store(signal_number, std::memory_order_relaxed);
@@ -301,20 +304,28 @@ bool parse_ipv4_literal(const std::string& text, in_addr& address) {
     return !text.empty() && ::inet_pton(AF_INET, text.c_str(), &address) == 1;
 }
 
+bool same_existing_file(const std::string& a, const std::string& b) {
+    std::error_code ec;
+    return std::filesystem::exists(a, ec) && !ec &&
+           std::filesystem::exists(b, ec) && !ec &&
+           std::filesystem::equivalent(a, b, ec) && !ec;
+}
+
 bool is_ipv4_loopback(const in_addr& address) {
     return (ntohl(address.s_addr) & 0xFF000000U) == 0x7F000000U;
 }
 
 std::optional<uint64_t> parse_u64_strict(const std::string& s, uint64_t min_val, uint64_t max_val) {
-    if (s.empty() || s[0] == '-') return std::nullopt;
-    try {
-        std::size_t idx = 0;
-        const unsigned long long v = std::stoull(s, &idx, 0);
-        if (idx != s.size() || v < min_val || v > max_val) return std::nullopt;
-        return static_cast<uint64_t>(v);
-    } catch (...) {
-        return std::nullopt;
-    }
+    // CLI numeric options are decimal.  Base 0 accepted leading-zero values as
+    // octal (e.g. --alias 0101 became 65 and --step 020000 became 8192), a
+    // surprising and potentially unsafe interpretation for real hardware.
+    if (s.empty()) return std::nullopt;
+    uint64_t v = 0U;
+    const char* begin = s.data();
+    const char* end = begin + s.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, v, 10);
+    if (ec != std::errc{} || ptr != end || v < min_val || v > max_val) return std::nullopt;
+    return v;
 }
 
 std::optional<std::filesystem::path> current_executable_path() {
@@ -512,6 +523,10 @@ int cmd_inspect_esi(const std::string& esi_path, bool require_phase1) {
 
 int cmd_sii_compile(const std::string& esi_path, const std::string& out_path, uint16_t alias,
                     const std::string& device_name, bool force_output) {
+    if (same_existing_file(esi_path, out_path)) {
+        std::cerr << "--out must not resolve to the input ESI file\n";
+        return 1;
+    }
     auto res = simucat::esi::parse_esi_file(esi_path);
     if (!res.ok || res.file.devices.empty()) {
         std::cerr << "Error parsing ESI: " << safe_for_terminal(res.error) << "\n";
@@ -817,7 +832,8 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
         const bool sync_ok = bus.slave(a).esc.dc_state().sync0_count >= static_cast<uint64_t>(total_cycles);
         const bool telemetry_consistent =
             servo != nullptr && servo->actual_position() == pos && servo->following_error() == ferr;
-        const bool healthy = ((sw & 0x006FU) == 0x0027U) && ((sw & 0x1000U) != 0U) &&
+        const bool healthy = ((sw & 0x006FU) == 0x0027U) &&
+                             ((sw & 0x1400U) == 0x1400U) &&
                              err_code == 0U && brake_released && sync_ok &&
                              telemetry_consistent &&
                              delta >= -kDemoTrackingToleranceCounts &&
@@ -842,6 +858,10 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
     }
     if (!ok) {
         std::cerr << "[SimuCAT] Demo failed: at least one axis is not in a healthy tracking state\n";
+        return 1;
+    }
+    if (!pcap_path.empty() && recorder.packet_count() == 0U) {
+        std::cerr << "[SimuCAT] Demo failed: --pcap produced no frames\n";
         return 1;
     }
 
@@ -1292,6 +1312,19 @@ int main(int argc, char** argv) {
             std::cerr << "Invalid --pcap-max-bytes value (expected a non-negative integer; 0=unlimited)\n";
             return kUsageError;
         }
+        if (options.count("--pcap-max-bytes") != 0U && pcap.empty()) {
+            std::cerr << "--pcap-max-bytes requires --pcap\n";
+            return kUsageError;
+        }
+        if (!pcap.empty() && *pcap_max_opt != 0U &&
+            *pcap_max_opt < kMinUsefulPcapQuotaBytes) {
+            std::cerr << "--pcap-max-bytes is too small to hold one captured frame\n";
+            return kUsageError;
+        }
+        if (!pcap.empty() && same_existing_file(topo, pcap)) {
+            std::cerr << "--pcap must not resolve to the topology input file\n";
+            return kUsageError;
+        }
         return cmd_demo_lexium3(topo, pcap, static_cast<int>(*cycles_opt),
                                 options.count("--force") != 0U, *pcap_max_opt);
     }
@@ -1326,7 +1359,20 @@ int main(int argc, char** argv) {
             std::cerr << "Invalid --pcap-max-bytes value (expected a non-negative integer; 0=unlimited)\n";
             return kUsageError;
         }
+        if (options.count("--pcap-max-bytes") != 0U && pcap.empty()) {
+            std::cerr << "--pcap-max-bytes requires --pcap\n";
+            return kUsageError;
+        }
+        if (!pcap.empty() && *pcap_max_opt != 0U &&
+            *pcap_max_opt < kMinUsefulPcapQuotaBytes) {
+            std::cerr << "--pcap-max-bytes is too small to hold one captured frame\n";
+            return kUsageError;
+        }
         const auto topo = opt("--topology", default_topology_path());
+        if (!pcap.empty() && same_existing_file(topo, pcap)) {
+            std::cerr << "--pcap must not resolve to the topology input file\n";
+            return kUsageError;
+        }
         const auto ifname = opt("--interface", "veth-sim");
         if ((tr == "tap" || tr == "veth") && ifname.empty()) {
             std::cerr << "--interface must not be empty\n";
@@ -1353,7 +1399,10 @@ int main(int argc, char** argv) {
         }
 
         std::string bind = opt("--bind", "127.0.0.1");
-        if (bind.empty()) bind = "0.0.0.0";
+        if (bind.empty()) {
+            std::cerr << "--bind must not be empty (default is 127.0.0.1)\n";
+            return kUsageError;
+        }
         uint16_t udp_port = 34980U;
         std::string peer_ip;
         uint16_t peer_port = 0U;

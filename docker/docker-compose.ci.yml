@@ -3,9 +3,12 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.dev
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
       - NET_RAW
+    network_mode: none
     security_opt:
       - no-new-privileges:true
     read_only: true

@@ -730,10 +730,15 @@ EsiDevice parse_device_node(const XmlNode& dev_node, const EsiVendor& vendor,
         EsiTypeResolver resolver(dev.data_types, expanded_subitems, expanded_string_bytes);
         const auto* objects = dict->child("Objects");
         if (objects) {
+            std::set<uint16_t> object_indices;
             for (const auto* o : objects->children_named("Object")) {
                 EsiObject obj;
                 if (const auto* n = o->child("Index")) obj.index = parse_u16_node(n, "Index");
                 else fail("Object is missing <Index>");
+                if (!object_indices.insert(obj.index).second) {
+                    fail("Duplicate Object index " + std::to_string(obj.index) +
+                         " in one Device definition");
+                }
                 obj.name = select_name(*o, "Name");
                 if (const auto* n = o->child("Type")) obj.type = n->trimmed_text();
                 if (const auto* n = o->child("BitSize")) obj.bit_size = parse_bit_size_node(n, "BitSize");
@@ -742,7 +747,8 @@ EsiDevice parse_device_node(const XmlNode& dev_node, const EsiVendor& vendor,
                     if (const auto* s = info->child("DefaultString")) obj.default_string = s->trimmed_text();
                 }
                 if (const auto* flags = o->child("Flags")) {
-                    parse_access_flags(*flags, obj.access, obj.pdo_mapping);
+                    parse_access_flags(*flags, obj.access, obj.pdo_mapping,
+                                       &obj.access_restriction);
                 }
 
                 // DataTypes are expanded once (arrays included), then shared
@@ -1307,6 +1313,10 @@ std::string phase1_device_error(const EsiDevice& device) {
             }
             const auto sm_idx = static_cast<std::size_t>(pdo.sm);
             const auto& sm = device.sync_managers[sm_idx];
+            if ((sm.enable & 0x01U) == 0U) {
+                return std::string(rx ? "RxPDO" : "TxPDO") +
+                       " refers to a disabled SyncManager";
+            }
             if (sm.type != expected_sm_type) {
                 return std::string(rx ? "RxPDO" : "TxPDO") +
                        " refers to a SyncManager with incompatible direction";

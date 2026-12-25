@@ -51,7 +51,10 @@ struct Cia402ServoConfig {
     bool enable_soft_limits = true;
     int32_t soft_limit_min = INT32_MIN;
     int32_t soft_limit_max = INT32_MAX;
-    bool fault_on_soft_limit = false;               // false = clamp, true = fault 0x8612
+    // Lexium 18ME manual: exceeding 607Dh limits is an alarm/stop condition.
+    // false is retained as an explicitly documented simulation-only clamping
+    // fallback, not the default device behavior.
+    bool fault_on_soft_limit = true;                // false = clamp, true = fault 0x8612
 
     bool enable_hw_limits = true;
     int32_t hw_limit_neg = -120'000'000;
@@ -65,12 +68,24 @@ struct Cia402ServoConfig {
 // Standard CiA 402 Error Codes (0x603F)
 namespace cia402_err {
 inline constexpr uint16_t kNoError          = 0x0000U;
-inline constexpr uint16_t kHardwareLimit    = 0x7300U;
+// 0x5443/0x5444 are the manual's positive/negative over-travel WARNINGS
+// (ALF2.0/ALF2.1), not a 0x7300 fault.  Legacy name kept for source
+// compatibility; the hardware-limit path treats it as a warning.
+inline constexpr uint16_t kHardwareLimit    = 0x5443U;
 inline constexpr uint16_t kFollowingError   = 0x8611U;
+// The manual describes soft-limit over-travel as alarm/stop but does not
+// assign a distinct 603F code.  0x8612 is a clearly documented SimuCAT
+// extension for that behavior.
 inline constexpr uint16_t kSoftLimitExceed  = 0x8612U;
 inline constexpr uint16_t kEnableJumpError  = 0x8611U;  // Lexium reports following/cmd jump as 0x8611
-inline constexpr uint16_t kExternalFault         = 0xFF01U;
+inline constexpr uint16_t kExternalFault         = 0xFF00U;  // manual user-defined exception
 inline constexpr uint16_t kParameterIncompatible = 0x6320U;
+// 203Fh is a 32-bit manufacturer code; low 16 bits are the vendor error code.
+inline constexpr uint32_t kManufacturerFollowingError = 0x00000470U;
+inline constexpr uint32_t kManufacturerParameterRange = 0x00000031U;
+inline constexpr uint32_t kManufacturerSoftLimitSetup = 0x00000841U;
+inline constexpr uint32_t kManufacturerPosTravelWarning = 0x00000F20U;
+inline constexpr uint32_t kManufacturerNegTravelWarning = 0x00000F21U;
 }  // namespace cia402_err
 
 // Schneider Lexium 18ME 23-bit CSP CiA 402 Servo Drive Model
@@ -88,6 +103,9 @@ public:
     [[nodiscard]] Cia402State pds_state() const noexcept { return state_; }
     [[nodiscard]] uint16_t statusword() const noexcept { return statusword_; }
     [[nodiscard]] uint16_t error_code() const noexcept { return error_code_; }
+    [[nodiscard]] uint32_t manufacturer_error_code() const noexcept { return manufacturer_error_code_; }
+    [[nodiscard]] uint16_t warning_code() const noexcept { return warning_code_; }
+    [[nodiscard]] int16_t torque_demand() const noexcept { return torque_demand_; }
     [[nodiscard]] int32_t actual_position() const noexcept;
     [[nodiscard]] int32_t actual_velocity() const noexcept;
     // Following error in user units, matching 0x60F4h.
@@ -98,7 +116,7 @@ public:
 
     // This is the topology cycle_time_us propagated by the loader; the
     // 1C32h/1C33h Cycle Time objects are programmed from it in nanoseconds.
-    void set_cycle_time_us(uint32_t cycle_time_us) noexcept;
+    bool set_cycle_time_us(uint32_t cycle_time_us);
     [[nodiscard]] uint32_t cycle_time_us() const noexcept { return cycle_time_us_; }
 
     // Programmatic fault/limit injection helpers
@@ -128,7 +146,7 @@ private:
     void update_csp_physics(double motor_target, double scale, double dt_sec);
     void update_deceleration(double decel_cps2, double dt_sec);
     bool finish_stop_with_brake(Cia402State next_state, double dt_sec);
-    void trigger_fault(uint16_t code) noexcept;
+    void trigger_fault(uint16_t code, uint32_t manufacturer_code = 0U) noexcept;
     [[nodiscard]] double compute_position_scale() const noexcept;
     [[nodiscard]] uint16_t compute_statusword() const noexcept;
     void update_touch_probes(CoeObjectDict& od);
@@ -147,15 +165,20 @@ private:
     uint16_t last_controlword_ = 0;
     uint16_t statusword_ = 0;
     uint16_t error_code_ = 0;
+    uint32_t manufacturer_error_code_ = 0;
+    uint16_t warning_code_ = 0;
+    uint32_t manufacturer_warning_code_ = 0;
     int8_t mode_display_ = 8;  // CSP
     int16_t quick_stop_option_ = 2;
     int16_t fault_reaction_option_ = 2;
+    int16_t disable_operation_option_ = 0;
 
     uint16_t torque_limit_pos_ = 3000;  // 60E0h (0.1 % rated torque)
     uint16_t torque_limit_neg_ = 3000;  // 60E1h
     uint16_t max_torque_limit_ = 3000;  // 6072h
 
     CoeObjectDict* od_ = nullptr;
+    EscCore* esc_ = nullptr;
     uint32_t cycle_time_us_ = 1000U;
 
     double pos_counts_ = 0.0;
@@ -168,6 +191,8 @@ private:
     // (and 60F4).  The telemetry getter clamps in user units.
     double following_error_ = 0.0;
     bool following_error_warning_ = false;
+    int32_t position_demand_ = 0;
+    int16_t torque_demand_ = 0;
 
     bool just_entered_op_enabled_ = false;
     bool brake_released_ = true;

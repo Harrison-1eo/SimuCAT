@@ -127,6 +127,7 @@ struct EsiObject {
     std::string default_data;
     std::string default_string;
     std::string access;
+    std::string access_restriction;  // object-level e.g. "PreOP" on <Access>
     std::string pdo_mapping;
     std::vector<EsiObjectSubItem> sub_items;
 };

@@ -38,8 +38,10 @@ uint16_t validate_sync_managers(const std::array<SyncManagerConfig, EscCore::kMa
             // 24 bytes including the 6-byte mailbox header.  Keep the default
             // mailbox contract conservative so no generated reply is silently
             // rejected by push_mailbox_tx().
-            return sm.enabled() && sm.is_mailbox() && sm.length >= 24U &&
-                   sm.is_ecat_write() == ecat_write && sm_range_valid(sm);
+            const unsigned direction = sm.control & 0x0CU;
+           const bool direction_ok = direction == (ecat_write ? 0x04U : 0x00U);
+           return sm.enabled() && sm.is_mailbox() && sm.length >= 24U &&
+                   direction_ok && sm_range_valid(sm);
         };
         // ETG mailbox configuration errors have priority over generic SM
         // configuration errors.  This includes a mailbox SM out of DPRAM range
@@ -63,6 +65,15 @@ uint16_t validate_sync_managers(const std::array<SyncManagerConfig, EscCore::kMa
     for (std::size_t i = 0; i < sms.size(); ++i) {
         if (require_mailboxes && i < 2U) continue;  // validated above
         if (!sms[i].enabled()) continue;
+        // Reserved operation modes and directions must not pass as ordinary
+        // process-data SyncManagers.  Only mailbox mode (10b) or normal mode
+        // (00b), and direction 00b/01b are defined by ET1100.
+        const unsigned mode = sms[i].control & 0x03U;
+        const unsigned direction = sms[i].control & 0x0CU;
+        if ((mode != 0x00U && mode != 0x02U) ||
+            (direction != 0x00U && direction != 0x04U)) {
+            return al_status::kInvalidSmConfig;
+        }
         if (!sm_range_valid(sms[i])) return al_status::kInvalidSmConfig;
         for (std::size_t j = 0; j < i; ++j) {
             if (require_mailboxes && j < 2U) continue;
@@ -76,8 +87,10 @@ uint16_t validate_sync_managers(const std::array<SyncManagerConfig, EscCore::kMa
 
     if (require_process_data) {
         const auto valid_process = [](const SyncManagerConfig& sm, bool ecat_write) {
-            return sm.enabled() && !sm.is_mailbox() && sm.length > 0U &&
-                   sm.is_ecat_write() == ecat_write && sm_range_valid(sm);
+            const unsigned direction = sm.control & 0x0CU;
+            const bool direction_ok = direction == (ecat_write ? 0x04U : 0x00U);
+            return sm.enabled() && (sm.control & 0x03U) == 0x00U && sm.length >= 2U &&
+                   direction_ok && sm_range_valid(sm);
         };
         if (!valid_process(sms[2], true)) return al_status::kInvalidOutputConfig;
         if (!valid_process(sms[3], false)) return al_status::kInvalidInputConfig;
@@ -99,7 +112,7 @@ bool fmmu_span(const FmmuEntry& f, FmmuSpan& out) noexcept {
         f.physical_start_bit > 7U) {
         return false;
     }
-    if ((f.type & 0xFCU) != 0U || (f.type & 0x03U) == 0U) return false;
+    if ((f.type & 0xFCU) != 0U) return false;
 
     const int64_t bit_count =
         static_cast<int64_t>(f.length - 1U) * 8 +
@@ -136,24 +149,14 @@ uint16_t fmmu_error_code(const FmmuEntry& f) noexcept {
 
 uint16_t validate_fmmus(const std::array<FmmuEntry, EscCore::kMaxFmmu>& fmmus) noexcept {
     std::array<FmmuSpan, EscCore::kMaxFmmu> spans{};
-    std::array<bool, EscCore::kMaxFmmu> active{};
     for (std::size_t i = 0; i < fmmus.size(); ++i) {
         if ((fmmus[i].activate & 0x01U) == 0U) continue;
         if (!fmmu_span(fmmus[i], spans[i])) return fmmu_error_code(fmmus[i]);
-        active[i] = true;
-        for (std::size_t j = 0; j < i; ++j) {
-            if (!active[j]) continue;
-            const bool logical_overlap =
-                spans[i].logical_begin < spans[j].logical_end &&
-                spans[j].logical_begin < spans[i].logical_end;
-            const bool physical_overlap =
-                spans[i].physical_begin < spans[j].physical_end &&
-                spans[j].physical_begin < spans[i].physical_end;
-            if (logical_overlap || physical_overlap) {
-                return fmmu_error_code(fmmus[i]);
-            }
-        }
     }
+    // ET1100 explicitly allows multiple FMMUs to point at the same physical
+    // memory and allows logical overlap.  For a read or write access the
+    // lowest-numbered matching FMMU of that direction wins; process_logical()
+    // implements that selection.  Overlap is therefore not an AL error.
     return al_status::kNoError;
 }
 
@@ -327,6 +330,20 @@ bool EscCore::load_sii_image(std::vector<uint8_t> image) {
     return applied;
 }
 
+void EscCore::begin_frame() {
+    in_frame_ = true;
+    pd_rx_pending_ = false;
+    pd_rx_pending_freerun_ = false;
+    // ET1100 Table 65: SII Write Enable is automatically cleared at the next
+    // SOF.  Keeping it across frames allowed a later half-write to reuse an
+    // old write-enable grant.
+    mem_[0x0502] = static_cast<uint8_t>(mem_[0x0502] & ~0x01U);
+    const auto sm2 = read_sm(2);
+    const bool valid = sm2.enabled() && !sm2.is_mailbox() &&
+                       static_cast<std::size_t>(sm2.start_addr) + sm2.length <= kMemorySize;
+    sm2_frame_coverage_.assign(valid ? static_cast<std::size_t>(sm2.length) : 0U, 0U);
+}
+
 void EscCore::end_frame() {
     if (!in_frame_) return;
     in_frame_ = false;
@@ -379,6 +396,18 @@ void EscCore::update_al_status_regs() noexcept {
     proto::write_u16_le(&mem_[0x0134], al_status_code_);
 }
 
+bool EscCore::set_dc_sync0_cycle_time_ns(uint32_t cycle_time_ns) {
+    if (cycle_time_ns == 0U) return false;
+    proto::write_u32_le(&mem_[0x09A0], cycle_time_ns);
+    dc_.sync0_cycle_time_ns = cycle_time_ns;
+    restart_dc_sync0_schedule();
+    if (dc_.sync1_active() && dc_.sync1_count == 0U) {
+        dc_.sync1_first_pulse_pending = true;
+    }
+    update_dc_system_time_regs();
+    return true;
+}
+
 uint64_t EscCore::next_sync1_pulse_ns() const noexcept {
     if (!dc_.sync1_active() || !dc_.sync0_armed) return 0U;
     if (!pending_sync1_pulses_.empty()) return pending_sync1_pulses_.front();
@@ -405,9 +434,10 @@ void EscCore::update_dc_system_time_regs() noexcept {
     }
     proto::write_u32_le(&mem_[0x092C], diff_reg);
 
-    // 0x0984 Activation Status
+    // 0x0984 Activation Status.  bit0 is "First SYNC0 pulse is pending", not
+    // "SYNC0 is enabled"; it clears once the first pulse has been generated.
     uint8_t act_st = 0;
-    if (dc_.sync0_active()) act_st |= 0x01U;
+    if (dc_.sync0_active() && dc_.sync0_first_pulse_pending) act_st |= 0x01U;
     if (!dc_.sync1_active()) {
         dc_.sync1_first_pulse_pending = false;
         pending_sync1_pulses_.clear();
@@ -416,6 +446,13 @@ void EscCore::update_dc_system_time_regs() noexcept {
     // cleared after the first pulse).
     if (dc_.sync1_active() && dc_.sync1_first_pulse_pending) act_st |= 0x02U;
     mem_[0x0984] = act_st;
+    // 0x0990 readback is the NEXT SYNC0 pulse time (ET1100 Table 114), not
+    // the last written Start Time.  Keep the programmed start in dc_state;
+    // the register view follows the running schedule.
+    const uint64_t next_sync0_readback =
+        (dc_.sync0_active() && dc_.sync0_armed) ? dc_.next_sync0_time_ns
+                                                : dc_.sync0_start_time_ns;
+    proto::write_u64_le(&mem_[0x0990], next_sync0_readback);
     // 0x0998..0x099F: read-only Next SYNC1 Pulse, derived from SYNC0+delay.
     proto::write_u64_le(&mem_[0x0998], next_sync1_pulse_ns());
 }
@@ -540,6 +577,7 @@ void EscCore::restart_dc_sync0_schedule() noexcept {
     pending_sync1_pulses_.clear();
     if (!dc_.sync0_active() || dc_.sync0_cycle_time_ns == 0U) {
         dc_.sync0_armed = false;
+        dc_.sync0_first_pulse_pending = false;
         dc_.sync1_first_pulse_pending = false;
         return;
     }
@@ -723,16 +761,21 @@ void EscCore::handle_sii_command() {
         } else {
             ctrl = static_cast<uint16_t>(ctrl | 0x2000U);  // Acknowledge / address error
         }
-    } else if (cmd == 0x03U) {
-        // ETG.1000.6 SII Reload: 0x0300 verifies the CRC-8 and reloads the
-        // configuration derived from the EEPROM image.  It is a configuration
-        // operation and must not rewrite live SM registers while process data
-        // is active.
+    } else if (cmd == 0x04U) {
+        // ET1100 Table 65: Command[10:8] == 100b is Reload.  The command
+        // verifies the CRC-8 and reloads the configuration derived from the
+        // EEPROM image.  It is a configuration operation and must not rewrite
+        // live SM registers while process data is active.
         ctrl = static_cast<uint16_t>(ctrl & ~0x0001U);
         if (al_state_ == AlState::SafeOp || al_state_ == AlState::Op ||
             !apply_sii_configuration()) {
             ctrl = static_cast<uint16_t>(ctrl | 0x0800U);  // checksum/format/state error
         }
+    } else if (cmd != 0x00U) {
+        // 011b is reserved by ET1100 Table 65 (as are all other undefined
+        // command values).  Fail the command instead of silently accepting it
+        // and, for example, allowing an accidental reload-like write.
+        ctrl = static_cast<uint16_t>(ctrl | 0x0800U);
     }
 
     // Command completed synchronously (busy bit 15 = 0)
@@ -954,7 +997,7 @@ bool EscCore::read_physical(uint16_t ado, std::span<uint8_t> out, bool bitwise_o
     const auto sm1 = read_sm(1);
     const bool sm1_valid_bounds = sm1.enabled() && sm1.is_mailbox() &&
                                   (static_cast<std::size_t>(sm1.start_addr) + sm1.length <= kMemorySize);
-    if (!bitwise_or && sm1_valid_bounds &&
+    if (sm1_valid_bounds &&
         ranges_overlap(ado, out.size(), sm1.start_addr, sm1.length)) {
         if ((mem_[0x0808 + 5] & 0x08U) == 0U) {
             return false;
@@ -998,23 +1041,30 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
 
     // FMMU and SyncManager configuration is only writable before process data
     // operation.  Rejecting these writes in SAFEOP/OP closes the time-of-check
-    // gap where a master could shrink/swap an already validated mapping.  It
-    // also keeps these registers out of reach of any FMMU (which is constrained
-    // to the 0x1000..0x4FFF DPRAM window by validate_fmmus).
+    // gap where a master could shrink/swap an already validated mapping.
     if ((al_state_ == AlState::SafeOp || al_state_ == AlState::Op) &&
-        (ranges_overlap(ado, in.size(), 0x0600U, 0x0080U) ||
-         ranges_overlap(ado, in.size(), 0x0800U, 0x0040U))) {
+        ranges_overlap(ado, in.size(), 0x0600U, 0x0080U)) {
         return false;
     }
 
-    // Preserve the SM register block so a PREOP-only post-write contract check
-    // can roll back a too-small mailbox length atomically.
-    const bool touches_sm_config = ranges_overlap(ado, in.size(), 0x0800U, 0x0040U);
-    std::array<uint8_t, 0x40U> sm_config_backup{};
-    if (touches_sm_config) {
-        std::copy_n(mem_.begin() + 0x0800, sm_config_backup.size(),
-                    sm_config_backup.begin());
+    // A write to a currently enabled SyncManager's Start/Length/Control is
+    // ignored per ET1100 (Activate.0 must be 0).  In particular, a master may
+    // change a genuinely disabled SM while in SAFEOP/OP; only its activation
+    // controls whether it is live.  Status and PDI-control bytes remain
+    // read-only.
+    if (ranges_overlap(ado, in.size(), 0x0800U, 0x0040U)) {
+        for (std::size_t i = 0; i < kMaxSm; ++i) {
+            if (!read_sm(i).enabled()) continue;
+            const uint16_t base = static_cast<uint16_t>(0x0800U + i * 8U);
+            if (ranges_overlap(ado, in.size(), base, 6U)) return false;
+        }
     }
+
+    // ET1100: BWR/APWR/FPWR access to 0x0900 latches the port receive
+    // timestamps (the data itself is not writable).  A direct 8-byte write of
+    // the System Time register 0x0910 is also a legal time-control input.
+    const bool dc_latch_write = ranges_overlap(ado, in.size(), 0x0900U, 4U);
+    const bool dc_system_time_write = ado == 0x0910U && in.size() == 8U;
 
     // Copy bytes into memory, protecting strictly read-only hardware info & status registers
     bool any_written = false;
@@ -1037,24 +1087,27 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
         any_written = true;
     }
 
+    if (dc_latch_write) {
+        any_written = true;  // timestamp latch is a write side effect, not RAM data
+    }
+    if (dc_system_time_write) {
+        const uint64_t requested_time = proto::read_u64_le(in.data());
+        const uint64_t local_plus_pll =
+            dc_.local_time_ns + static_cast<uint64_t>(dc_.pll_drift_correction_ns);
+        const uint64_t offset_bits = requested_time - local_plus_pll;
+        std::memcpy(&dc_.system_time_offset_ns, &offset_bits, sizeof(offset_bits));
+        dc_.last_system_time_diff_ns = 0;
+        dc_.pll_drift_correction_ns = 0;
+        update_dc_system_time_regs();
+        any_written = true;
+    }
     if (!any_written) {
         return false;
     }
-    if (touches_sm_config && al_state_ == AlState::PreOp) {
-        // Revalidate the complete mailbox layout after every PREOP SM write.
-        // Checking only length would allow moving SM1 over register space
-        // (e.g. start=0x0800) and letting subsequent mailbox replies corrupt
-        // the SyncManager configuration.  Roll back the register block on any
-        // invalid result so the previously accepted layout stays intact.
-        std::array<SyncManagerConfig, kMaxSm> candidate{};
-        for (std::size_t i = 0; i < kMaxSm; ++i) candidate[i] = read_sm(i);
-        if (validate_sync_managers(candidate, true, false) != al_status::kNoError) {
-            std::copy(sm_config_backup.begin(), sm_config_backup.end(),
-                      mem_.begin() + 0x0800);
-            return false;
-        }
-    }
-
+    // While an SM is disabled its configuration may be temporarily invalid:
+    // masters disable the SM, write Start/Length/Control, then re-enable it.
+    // The complete layout is checked atomically on PREOP->SAFEOP (and the
+    // PREOP entry), not after every partial configuration write.
     const uint64_t wlen = in.size();
 
     // Side-effect: AL Control (0x0120..0x0121)
@@ -1100,6 +1153,7 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
         // time (or the current time when no start was programmed); retaining
         // the old phase is not a legal hardware configuration transition.
         restart_dc_sync0_schedule();
+        if (dc_.sync0_active()) dc_.sync0_first_pulse_pending = true;
         if (dc_.sync1_active() && dc_.sync1_count == 0U) {
             dc_.sync1_first_pulse_pending = true;
         }
@@ -1114,9 +1168,22 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
     }
     if (ranges_overlap(ado, wlen, 0x0981U, 1U)) {
         const bool was_sync1_active = dc_.sync1_active();
+        const bool was_sync0_active = dc_.sync0_active();
         dc_.activation_reg = mem_[0x0981];
+        if (dc_.sync0_active() && !was_sync0_active) {
+            dc_.sync0_first_pulse_pending = true;
+            if (dc_.sync0_start_programmed &&
+                dc_.sync0_start_time_ns <= dc_.system_time_ns()) {
+                // The manual's 0x990-0x920 start time must be far enough in
+                // the future when DC (0x981=0x03) is enabled.
+                al_error_ = true;
+                al_status_code_ = al_status::kSync0StartTimeError;
+                update_al_status_regs();
+            }
+        }
         if (!dc_.sync0_active()) {
             dc_.sync0_armed = false;
+            dc_.sync0_first_pulse_pending = false;
         } else if (!dc_.sync0_armed) {
             // The master may write start -> activation -> cycle.  The start
             // value must survive the temporary cycle==0 / inactive state.
@@ -1141,6 +1208,24 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
             last_pdi_activity_ns_ = last_bus_time_ns_;
         }
         update_dl_status_reg();
+    }
+    if (ranges_overlap(ado, wlen, 0x0420U, 2U)) {
+        const uint16_t timeout = proto::read_u16_le(&mem_[0x0420]);
+        if (timeout == 0U) {
+            // Disabling the PD watchdog must clear its expired latch and
+            // 0x0440 status instead of leaving a false "not OK" forever.
+            pd_wdog_expired_ = false;
+            pd_wdog_counter_ = 0U;
+            pd_rx_seen_ = false;
+            mem_[0x0442] = 0U;
+            mem_[0x0440] = kWdogStatusPdOk;
+            mem_[0x0441] = 0U;
+        } else if (al_state_ == AlState::Op) {
+            last_pd_rx_ns_ = last_bus_time_ns_;
+            pd_rx_seen_ = true;
+            pd_wdog_expired_ = false;
+            mem_[0x0440] = kWdogStatusPdOk;
+        }
     }
 
     // Side-effect: SM0 Mailbox Out write.  A complete mailbox frame must begin
@@ -1170,11 +1255,38 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
         }
     }
 
-    // Side-effect: SM2 Process Data Outputs write
+    // Side-effect: SM2 Process Data Outputs write.  Trigger only once the
+    // complete output image has been written, possibly by several datagrams
+    // in the same frame.  A partial write must not extend the watchdog.
     const auto sm2 = read_sm(2);
-    if (sm2.enabled() && !sm2.is_mailbox() &&
-        static_cast<std::size_t>(sm2.start_addr) + sm2.length <= kMemorySize &&
-        ranges_overlap(ado, wlen, sm2.start_addr, sm2.length)) {
+    const uint64_t sm2_begin = sm2.start_addr;
+    const uint64_t sm2_end = sm2_begin + sm2.length;
+    const uint64_t write_end = static_cast<uint64_t>(ado) + wlen;
+    const bool sm2_valid = sm2.enabled() && !sm2.is_mailbox() && sm2.length > 0U &&
+                           sm2_end <= kMemorySize;
+    bool sm2_complete_write = false;
+    if (sm2_valid && ado < sm2_end && write_end > sm2_begin) {
+        if (in_frame_) {
+            if (sm2_frame_coverage_.size() != sm2.length) {
+                sm2_frame_coverage_.assign(sm2.length, 0U);
+            }
+            const uint64_t lo = std::max<uint64_t>(ado, sm2_begin);
+            const uint64_t hi = std::min<uint64_t>(write_end, sm2_end);
+            if (lo < hi) {
+                std::fill(sm2_frame_coverage_.begin() +
+                              static_cast<std::ptrdiff_t>(lo - sm2_begin),
+                          sm2_frame_coverage_.begin() +
+                              static_cast<std::ptrdiff_t>(hi - sm2_begin),
+                          0xFFU);
+            }
+            sm2_complete_write =
+                std::all_of(sm2_frame_coverage_.begin(), sm2_frame_coverage_.end(),
+                            [](uint8_t bits) { return bits == 0xFFU; });
+        } else {
+            sm2_complete_write = ado <= sm2_begin && sm2_end <= write_end;
+        }
+    }
+    if (sm2_complete_write) {
         if (sm2.watchdog_enabled()) {
             reset_pd_watchdog(bus_time_ns);
         }
@@ -1206,138 +1318,147 @@ void EscCore::process_logical(proto::DatagramView& dg, uint64_t bus_time_ns) {
     // FMMUs are normally validated on SAFEOP/OP entry, but PREOP masters may
     // still write FMMU registers and send logical datagrams.  Revalidate the
     // complete live mapping before every logical access so an active FMMU can
-    // never escape the approved DPRAM window or bypass register side effects.
+    // never escape the approved DPRAM window.  ET1100 permits overlapping
+    // FMMUs and physical aliases: for each direction the lowest-numbered
+    // matching FMMU owns a logical bit, which is implemented below with
+    // per-direction ownership masks.
     std::array<FmmuEntry, kMaxFmmu> fmmu_snapshot{};
     for (std::size_t i = 0; i < kMaxFmmu; ++i) fmmu_snapshot[i] = read_fmmu(i);
     if (validate_fmmus(fmmu_snapshot) != al_status::kNoError) return;
 
     bool any_read = false;
     bool any_write = false;
-    bool touched_sm2 = false;
+
+    // The SM1 mailbox-empty read guard must also apply to logical reads via an
+    // FMMU, not only physical APRD/FPRD/BRD paths.  Otherwise an FMMU could
+    // expose stale mailbox bytes with a positive WKC while the mailbox is empty.
+    const auto sm1 = read_sm(1);
+    const bool sm1_valid_bounds = sm1.enabled() && sm1.is_mailbox() &&
+                                  (static_cast<std::size_t>(sm1.start_addr) + sm1.length <= kMemorySize);
+    const bool sm1_readable = sm1_valid_bounds && (mem_[0x0808 + 5] & 0x08U) != 0U;
 
     const auto sm2 = read_sm(2);
     const bool sm2_valid = sm2.enabled() &&
                            (static_cast<std::size_t>(sm2.start_addr) + sm2.length <= kMemorySize);
-
-    for (std::size_t fi = 0; fi < kMaxFmmu; ++fi) {
-        const auto& f = fmmu_snapshot[fi];
-        if ((f.activate & 0x01U) == 0U || f.length == 0U) continue;
-        const uint64_t f_log_start = f.logical_start_addr;
-        const uint64_t f_len = f.length;
-        if (f_log_start + f_len > 0x100000000ULL) continue;
-
-        const bool f_read = allow_read && ((f.type & 0x01U) != 0U);
-        const bool f_write = allow_write && ((f.type & 0x02U) != 0U);
-        if (!f_read && !f_write) continue;
-
-        if (!ranges_overlap(dg_addr, dg_len, f_log_start, f_len)) {
-            continue;
-        }
-
-        // Refresh DC registers if FMMU read overlaps 0x0900..0x09FF
-        if (f_read && ranges_overlap(f.physical_start_addr, f_len + 1U, 0x0900U, 0x0100U)) {
-            update_dc_system_time_regs();
-        }
-
-        // Fast byte-aligned path (covers standard PDOs with zero overhead)
-        if (f.logical_start_bit == 0U && f.logical_stop_bit == 7U && f.physical_start_bit == 0U) {
-            const uint64_t ov_start = std::max(dg_addr, f_log_start);
-            const uint64_t ov_end = std::min(dg_addr + dg_len, f_log_start + f_len);
-            if (ov_end <= ov_start) continue;
-            const uint64_t ov_len = ov_end - ov_start;
-            const std::size_t dg_off = static_cast<std::size_t>(ov_start - dg_addr);
-            const uint64_t phys_off = static_cast<uint64_t>(f.physical_start_addr) + (ov_start - f_log_start);
-            if (phys_off + ov_len > kMemorySize) continue;
-
-            if (f_read && f_write) {
-                for (uint64_t i = 0; i < ov_len; ++i) {
-                    const uint16_t pa = static_cast<uint16_t>(phys_off + i);
-                    const uint8_t old_phys = mem_[pa];
-                    if (!is_ecat_readonly_reg(pa)) {
-                        mem_[pa] = dg_data[dg_off + static_cast<std::size_t>(i)];
-                        any_write = true;
-                    }
-                    dg_data[dg_off + static_cast<std::size_t>(i)] = old_phys;
-                    any_read = true;
-                }
-            } else if (f_read) {
-                std::memcpy(dg_data.data() + dg_off, &mem_[phys_off], static_cast<std::size_t>(ov_len));
-                any_read = true;
-            } else if (f_write) {
-                if (phys_off >= 0x1000U) {
-                    std::memcpy(&mem_[phys_off], dg_data.data() + dg_off, static_cast<std::size_t>(ov_len));
-                    any_write = true;
-                } else {
-                    for (uint64_t i = 0; i < ov_len; ++i) {
-                        const uint16_t pa = static_cast<uint16_t>(phys_off + i);
-                        if (!is_ecat_readonly_reg(pa)) {
-                            mem_[pa] = dg_data[dg_off + static_cast<std::size_t>(i)];
-                            any_write = true;
-                        }
-                    }
-                }
+    // An ET1100 SyncManager watchdog trigger requires a complete write of the
+    // SM buffer, not merely a write that overlaps it.  Track which SM2 bits a
+    // logical write datagram actually covers; bit-level FMMUs may only cover a
+    // subset of a byte, so this is a bit-exact bitmap.
+    std::vector<uint8_t> local_sm2_coverage;
+    std::vector<uint8_t>* sm2_write_coverage = nullptr;
+    if (sm2_valid && allow_write) {
+        if (in_frame_) {
+            if (sm2_frame_coverage_.size() != sm2.length) {
+                sm2_frame_coverage_.assign(sm2.length, 0U);
             }
-
-            if (f_write && sm2_valid && ranges_overlap(phys_off, ov_len, sm2.start_addr, sm2.length)) {
-                touched_sm2 = true;
-            }
-            continue;
-        }
-
-        // Exact ET1100 bit-level mapping path using 64-bit bit indices (safe for logical_addr >= 0x20000000!)
-        const uint64_t log_bit_begin = f_log_start * 8ULL + f.logical_start_bit;
-        const uint64_t log_bit_end = (f_log_start + f_len - 1ULL) * 8ULL + f.logical_stop_bit;
-        if (log_bit_end < log_bit_begin) continue;
-        const uint64_t dg_bit_begin = dg_addr * 8ULL;
-        const uint64_t dg_bit_end = (dg_addr + dg_len) * 8ULL - 1ULL;
-        if (log_bit_end < dg_bit_begin || log_bit_begin > dg_bit_end) continue;
-        const uint64_t first_lbit = std::max(log_bit_begin, dg_bit_begin);
-        const uint64_t last_lbit = std::min(log_bit_end, dg_bit_end);
-        const uint64_t phys_bit_begin = static_cast<uint64_t>(f.physical_start_addr) * 8ULL + f.physical_start_bit;
-
-        // Iterate only the intersection with the datagram, never the whole
-        // programmed FMMU window (a 64 KiB mapping would otherwise cost 524k
-        // loop iterations per datagram per FMMU).
-        for (uint64_t lbit = first_lbit; lbit <= last_lbit; ++lbit) {
-            const uint64_t k = lbit - log_bit_begin;
-            const uint64_t lbyte = lbit >> 3U;
-            const uint8_t lshift = static_cast<uint8_t>(lbit & 7U);
-            const uint64_t pbit = phys_bit_begin + k;
-            const uint64_t pbyte = pbit >> 3U;
-            const uint8_t pshift = static_cast<uint8_t>(pbit & 7U);
-            if (pbyte >= kMemorySize) continue;
-
-            const std::size_t dg_idx = static_cast<std::size_t>(lbyte - dg_addr);
-            const uint16_t paddr = static_cast<uint16_t>(pbyte);
-            const uint8_t old_phys_bit = static_cast<uint8_t>(
-                (static_cast<unsigned>(mem_[paddr]) >> pshift) & 1U);
-            const uint8_t in_dg_bit = static_cast<uint8_t>(
-                (static_cast<unsigned>(dg_data[dg_idx]) >> lshift) & 1U);
-
-            if (f_write && !is_ecat_readonly_reg(paddr)) {
-                if (in_dg_bit != 0U) {
-                    mem_[paddr] = static_cast<uint8_t>(mem_[paddr] | (1U << pshift));
-                } else {
-                    mem_[paddr] = static_cast<uint8_t>(mem_[paddr] & ~(1U << pshift));
-                }
-                any_write = true;
-                if (sm2_valid && paddr >= sm2.start_addr &&
-                    paddr < static_cast<uint32_t>(sm2.start_addr) + sm2.length) {
-                    touched_sm2 = true;
-                }
-            }
-            if (f_read) {
-                if (old_phys_bit != 0U) {
-                    dg_data[dg_idx] = static_cast<uint8_t>(dg_data[dg_idx] | (1U << lshift));
-                } else {
-                    dg_data[dg_idx] = static_cast<uint8_t>(dg_data[dg_idx] & ~(1U << lshift));
-                }
-                any_read = true;
-            }
+            sm2_write_coverage = &sm2_frame_coverage_;
+        } else {
+            local_sm2_coverage.assign(sm2.length, 0U);
+            sm2_write_coverage = &local_sm2_coverage;
         }
     }
 
-    if (touched_sm2) {
+    // For LRW the incoming datagram bytes carry the write data while the same
+    // bytes later receive read data.  Preserve the original write source.
+    std::vector<uint8_t> input_copy;
+    if (allow_read && allow_write) input_copy.assign(dg_data.begin(), dg_data.end());
+    const uint8_t* write_source = input_copy.empty() ? dg_data.data() : input_copy.data();
+
+    std::vector<uint8_t> read_output(dg_data.begin(), dg_data.end());
+    std::vector<uint8_t> read_claimed(dg_data.size(), 0U);
+    std::vector<uint8_t> write_claimed(dg_data.size(), 0U);
+
+    const auto for_each_mapped_bit = [&](const FmmuEntry& f, auto&& fn) {
+        const uint64_t log_bit_begin =
+            f.logical_start_addr * 8ULL + f.logical_start_bit;
+        const uint64_t log_bit_end =
+            (f.logical_start_addr + f.length - 1ULL) * 8ULL + f.logical_stop_bit;
+        const uint64_t dg_bit_begin = dg_addr * 8ULL;
+        const uint64_t dg_bit_end = (dg_addr + dg_len) * 8ULL - 1ULL;
+        if (log_bit_begin > dg_bit_end || log_bit_end < dg_bit_begin) return;
+        const uint64_t first_lbit = std::max(log_bit_begin, dg_bit_begin);
+        const uint64_t last_lbit = std::min(log_bit_end, dg_bit_end);
+        const uint64_t phys_bit_begin =
+            static_cast<uint64_t>(f.physical_start_addr) * 8ULL + f.physical_start_bit;
+        for (uint64_t lbit = first_lbit; lbit <= last_lbit; ++lbit) {
+            const uint64_t pbit = phys_bit_begin + (lbit - log_bit_begin);
+            const uint64_t pbyte = pbit >> 3U;
+            if (pbyte >= kMemorySize) continue;
+            const std::size_t dg_idx = static_cast<std::size_t>((lbit >> 3U) - dg_addr);
+            const uint8_t lshift = static_cast<uint8_t>(lbit & 7U);
+            const uint8_t pshift = static_cast<uint8_t>(pbit & 7U);
+            fn(dg_idx, lshift, static_cast<uint16_t>(pbyte), pshift);
+        }
+    };
+
+    // Read pass: lower-numbered FMMUs claim each logical bit first.  Reads
+    // run before any writes so an LRW returns the previously stored data.
+    if (allow_read) {
+        for (const auto& f : fmmu_snapshot) {
+            if ((f.activate & 0x01U) == 0U || f.length == 0U ||
+                (f.type & 0x01U) == 0U) {
+                continue;
+            }
+            if (sm1_valid_bounds && !sm1_readable &&
+                ranges_overlap(f.physical_start_addr, f.length, sm1.start_addr, sm1.length)) {
+                continue;
+            }
+            for_each_mapped_bit(f, [&](std::size_t idx, uint8_t lshift,
+                                       uint16_t paddr, uint8_t pshift) {
+                const uint8_t bit = static_cast<uint8_t>(1U << lshift);
+                if ((read_claimed[idx] & bit) != 0U) return;
+                read_claimed[idx] = static_cast<uint8_t>(read_claimed[idx] | bit);
+                const bool value = (mem_[paddr] & static_cast<uint8_t>(1U << pshift)) != 0U;
+                if (value) {
+                    read_output[idx] = static_cast<uint8_t>(read_output[idx] | bit);
+                } else {
+                    read_output[idx] = static_cast<uint8_t>(read_output[idx] & ~bit);
+                }
+                any_read = true;
+            });
+        }
+    }
+    if (any_read) {
+        std::copy(read_output.begin(), read_output.end(), dg_data.begin());
+    }
+
+    // Write pass: again the lowest-numbered FMMU of the write direction wins.
+    if (allow_write) {
+        for (const auto& f : fmmu_snapshot) {
+            if ((f.activate & 0x01U) == 0U || f.length == 0U ||
+                (f.type & 0x02U) == 0U) {
+                continue;
+            }
+            for_each_mapped_bit(f, [&](std::size_t idx, uint8_t lshift,
+                                       uint16_t paddr, uint8_t pshift) {
+                const uint8_t bit = static_cast<uint8_t>(1U << lshift);
+                if ((write_claimed[idx] & bit) != 0U) return;
+                if (is_ecat_readonly_reg(paddr)) return;
+                write_claimed[idx] = static_cast<uint8_t>(write_claimed[idx] | bit);
+                const bool value = (write_source[idx] & bit) != 0U;
+                if (value) {
+                    mem_[paddr] = static_cast<uint8_t>(mem_[paddr] |
+                                                       static_cast<uint8_t>(1U << pshift));
+                } else {
+                    mem_[paddr] = static_cast<uint8_t>(mem_[paddr] &
+                                                       ~static_cast<uint8_t>(1U << pshift));
+                }
+                any_write = true;
+                if (sm2_write_coverage != nullptr && !sm2_write_coverage->empty() &&
+                    paddr >= sm2.start_addr &&
+                    paddr < static_cast<uint32_t>(sm2.start_addr) + sm2.length) {
+                    (*sm2_write_coverage)[static_cast<std::size_t>(paddr - sm2.start_addr)] |=
+                        static_cast<uint8_t>(1U << pshift);
+                }
+            });
+        }
+    }
+
+    const bool sm2_complete_write =
+        sm2_write_coverage != nullptr && !sm2_write_coverage->empty() &&
+        std::all_of(sm2_write_coverage->begin(), sm2_write_coverage->end(),
+                    [](uint8_t bits) { return bits == 0xFFU; });
+    if (sm2_complete_write) {
         if (sm2.watchdog_enabled()) {
             reset_pd_watchdog(bus_time_ns);
         }
@@ -1366,6 +1487,7 @@ void EscCore::process_logical(proto::DatagramView& dg, uint64_t bus_time_ns) {
         if (delta > 0U) dg.add_wkc(delta);
     }
 }
+
 
 void EscCore::process_datagram(proto::DatagramView& dg, uint64_t bus_time_ns) {
     bool frmw_reference_seen = false;
@@ -1500,10 +1622,9 @@ void EscCore::process_datagram_impl(proto::DatagramView& dg, uint64_t bus_time_n
                 dg.add_wkc(1U);
             }
         } else if (cmd == proto::Command::BWR) {
-            // Note: BWR to 0x0900 is handled specially for DC port timestamp latching by TopologyGraph
-            if (ado == 0x0900U && !data.empty()) {
-                dg.add_wkc(1U);
-            } else if (write_physical(ado, data, bus_time_ns)) {
+            // 0x0900 is a latch side effect, not writable RAM; write_physical
+            // accepts all writing commands that overlap it (ET1100 Table 95).
+            if (write_physical(ado, data, bus_time_ns)) {
                 dg.add_wkc(1U);
             }
         } else if (cmd == proto::Command::BRW) {
@@ -1568,6 +1689,7 @@ void EscCore::step_time(uint64_t bus_time_ns) {
             for (uint64_t guard = 0; guard < kMaxCatchupTicks; ++guard) {
                 if (static_cast<int64_t>(sys_time - dc_.next_sync0_time_ns) < 0) break;
                 ++dc_.sync0_count;
+                dc_.sync0_first_pulse_pending = false;
                 mem_[0x098E] = static_cast<uint8_t>(dc_.sync0_count & 0x01U);
                 const uint64_t fire_time = dc_.next_sync0_time_ns;
                 dc_.next_sync0_time_ns += cyc;

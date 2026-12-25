@@ -719,6 +719,9 @@ SiiSummary SiiCompiler::parse(std::span<const uint8_t> image) {
                     return malformed("PDO references a non-existent SyncManager");
                 }
                 const auto& sm = out.sync_managers[pdo.sync_manager];
+                if ((sm.enable & 0x01U) == 0U) {
+                    return malformed("PDO references a disabled SyncManager");
+                }
                 if (rx && sm.type != esi::SyncManagerType::Outputs) {
                     return malformed("RxPDO references a non-Output SyncManager");
                 }
