@@ -84,8 +84,11 @@ here.
     are gear-scaled; 60C5h/60C6h remain exposed as UDINT compatibility objects
     for unimplemented profile modes.  605Ch disable-operation option -4 uses
     the 6085h ramp; -3/-1/0 stop immediately.  -2/+1 (which need the unmodeled
-    6084h/609Ah ramp) are rejected with 06090030.  60B0h/60B1h/60B2h offsets
-    and the 607Eh bit-7 CSP position polarity are applied.
+    6084h/609Ah ramp) are rejected with 06090030.  60B0h position offset and
+    the 607Eh bit-7 CSP position polarity are applied.  60B1h velocity
+    feedforward is active only when C01.13 (2001h:14) = 5 and C01.14
+    (2001h:15) > 0 (607Eh bit6 is its polarity); 60B2h torque offset is
+    gated by C01.16 (2001h:17)=5 and C01.17 (2001h:18)>0, per manual.
     Directional/absolute torque limits (60E0h/60E1h/6072h), 60FEh logical
     digital outputs (DO1..DO3 bits, gated by manual extension 2004h:5Ah == 2),
     implemented quick-stop/fault-reaction option codes and two-channel touch
@@ -171,10 +174,14 @@ here.
   sub0 count is exact.  Ordinary single-subindex SDO access works.
 - 605Dh (halt option) is not modeled because the manual's mode/table wording
   conflicts with the CSP register description; CSP controlword bit8 is not used.
-  `607Eh` implements only the CSP-relevant bit7; bits6/5 belong to velocity and
-  torque modes that are otherwise outside Phase 1.  Soft-limit code 8612h has no
-  documented manufacturer equivalent in this manual revision and is marked as
-  a SimuCAT extension; 203Fh supplies the documented manufacturer diagnostic.
+  `607Eh` implements the CSP position bit7 and bit6 for 60B1 feedforward
+  polarity; mode-specific bit5 is outside Phase 1.  Soft-limit code 8612h has
+  no documented manufacturer equivalent in this manual revision and is marked
+  as a SimuCAT extension; 203Fh supplies the documented manufacturer diagnostic.
+- The manual p.178 lists 2013:1A/1B/1E (newer diagnostics) absent from the
+  official V001 ESI; the record retains the ESI-defined 0..19 shape with count
+  19.  2013:04 is exposed RW following the manual, although the ESI marks it
+  ro.  These two source conflicts are documented rather than silently guessed.
 - Phase 1 supports only mode 8 (CSP), the Lexium 18ME-style servo model and the
   stop-option subset above; PP/PV/PT/HM/CSV/CST and topology features listed
   as Phase 2 remain roadmap items.
@@ -188,8 +195,9 @@ here.
 ## Prerequisites
 
 - CMake **≥ 3.25** (the presets use CMakePresets schema version 6), or GNU Make.
-- A C++20 compiler with `<span>`; tested with Ubuntu 24.04 GCC 13.3 and macOS
-  Apple Clang.
+- A C++20 compiler with `<span>` and floating-point `std::from_chars`
+  (GCC 11+/Clang 14+); tested with Ubuntu 24.04 GCC 13.3 and macOS Apple Clang.
+  GCC 10 is rejected at configure time.
 - Python 3 and tshark for the full L2 capture audit (`make check`); use
   `make check-local` on macOS/offline hosts without `tshark`.
 - Optional for L3: Docker with `NET_ADMIN`/`NET_RAW`, or WSL2 with SOEM v1.4.0

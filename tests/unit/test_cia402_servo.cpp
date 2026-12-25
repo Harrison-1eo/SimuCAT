@@ -266,8 +266,8 @@ TEST_CASE("CiA 402 6502h CSP bit 7, 1C32/1C33 sync objects, 2013:6 C13.05, and 2
     for (uint8_t i = 1U; i <= 19U; ++i) {
         const auto* entry = h.od.find_entry(0x2013U, i);
         REQUIRE(entry != nullptr);
-        const bool rw = i == 2U || i == 3U || i == 6U || i == 7U || i == 8U ||
-                        i == 9U || i == 17U || i == 18U;
+        const bool rw = i == 2U || i == 3U || i == 4U || i == 6U || i == 7U ||
+                        i == 8U || i == 9U || i == 17U || i == 18U;
         CHECK(entry->access == (rw ? sim::OdAccess::RW : sim::OdAccess::RO));
     }
     CHECK_EQ(h.od.get_u16(0x2013U, 3U), 8U);

@@ -1074,6 +1074,14 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
     for (std::size_t i = 0; i < kMaxSm; ++i) {
         sm_activate_before[i] = read_sm(i).activate;
     }
+    // If a wide datagram both mutates other registers and re-enables an SM,
+    // a failed candidate validation must undo the whole datagram's RAM image,
+    // not only the 0x0800 block.
+    std::vector<uint8_t> write_region_before;
+    if ((al_state_ == AlState::SafeOp || al_state_ == AlState::Op) &&
+        ranges_overlap(ado, in.size(), 0x0800U, 0x0040U)) {
+        write_region_before.assign(&mem_[ado], &mem_[ado] + in.size());
+    }
 
     // ET1100: BWR/APWR/FPWR access to 0x0900 latches the port receive
     // timestamps (the data itself is not writable).  A direct 8-byte write of
@@ -1139,7 +1147,11 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
         if (newly_activated) {
             const uint16_t err = validate_sync_managers(sms_after, true, true);
             if (err != al_status::kNoError) {
-                std::memcpy(&mem_[0x0800], sm_memory_before.data(), sm_memory_before.size());
+                if (write_region_before.size() == in.size()) {
+                    std::memcpy(&mem_[ado], write_region_before.data(), in.size());
+                } else {
+                    std::memcpy(&mem_[0x0800], sm_memory_before.data(), sm_memory_before.size());
+                }
                 al_error_ = true;
                 al_status_code_ = err;
                 update_al_status_regs();
@@ -1221,15 +1233,22 @@ bool EscCore::write_physical(uint16_t ado, std::span<const uint8_t> in, uint64_t
     if (ranges_overlap(ado, wlen, 0x0981U, 1U)) {
         const bool was_sync1_active = dc_.sync1_active();
         const bool was_sync0_active = dc_.sync0_active();
+        const uint8_t previous_activation = dc_.activation_reg;
         dc_.activation_reg = mem_[0x0981];
         if (dc_.sync0_active() && !was_sync0_active) {
             dc_.sync0_first_pulse_pending = true;
             if (dc_.sync0_start_programmed &&
                 dc_.sync0_start_time_ns <= dc_.system_time_ns()) {
                 // The manual's 0x990-0x920 start time must be far enough in
-                // the future when DC (0x981=0x03) is enabled.
+                // the future when DC (0x981=0x03) is enabled.  Do not leave
+                // the invalid activation armed: fail closed to the previous
+                // register value and report 0x2D.
                 al_error_ = true;
                 al_status_code_ = al_status::kSync0StartTimeError;
+                dc_.activation_reg = previous_activation;
+                mem_[0x0981] = previous_activation;
+                dc_.sync0_armed = false;
+                dc_.sync0_first_pulse_pending = false;
                 update_al_status_regs();
             }
         }

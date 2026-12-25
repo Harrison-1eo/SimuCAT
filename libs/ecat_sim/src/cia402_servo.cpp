@@ -345,8 +345,8 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
             // Official DT2013 gives 2/3/6/7/8/9/17/18 write access and the
             // following non-zero defaults.  The reference fixture omitted
             // these slots; its placeholders must preserve the real metadata.
-            const bool rw = i == 2U || i == 3U || i == 6U || i == 7U || i == 8U ||
-                            i == 9U || i == 17U || i == 18U;
+            const bool rw = i == 2U || i == 3U || i == 4U || i == 6U || i == 7U ||
+                            i == 8U || i == 9U || i == 17U || i == 18U;
             uint16_t def = 0U;
             if (i == 3U) def = 8U;
             else if (i == 6U) def = 1U;
@@ -359,6 +359,11 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
         }
     }
     od.add_u8(0x2013U, 0U, "Number of Entries", 19U, OdAccess::RO);
+    // The manual p.178 lists 2013:04 (C13.03 sync detection mode) as writable;
+    // the vendor ESI marks it ro.  Follow the controller manual (the same
+    // conflict also affects newer manual-only 1A/1B/1E entries, which the
+    // official V001 ESI does not define; those remain out of this record).
+    if (auto* sync4 = od.find_entry(0x2013U, 4U)) sync4->access = OdAccess::RW;
     od.add_u16(0x2013U, 6U, "C13.05 Sync setting", 1U, OdAccess::RW);
     if (auto* e = od.find_entry(0x2013U, 6U)) {
         e->on_write = [](std::span<const uint8_t> data) -> uint32_t {
@@ -1124,12 +1129,33 @@ void Cia402ServoDevice::on_cycle_step(double dt_sec, DeviceContext& ctx) {
     const uint8_t polarity = ctx.od->get_u8(0x607EU, 0U);
     double commanded_position = static_cast<double>(raw_target) +
                                 static_cast<double>(position_offset);
-    // Manual 607Eh: bit7 inverts the CSP position command; bits6/5 apply to
-    // velocity/torque modes, which Phase 1 does not implement.
+    // Manual 607Eh: bit7 inverts the CSP position command.  In CSP, 60B1 is
+    // an external velocity feedforward only when C01.13 (2001:14)=5 and
+    // C01.14 (2001:15)>0; bit6 is its polarity.  Likewise 60B2 needs
+    // C01.16 (2001:17)=5 and C01.17 (2001:18)>0.  Defaults disable both.
     if ((polarity & 0x80U) != 0U) commanded_position = -commanded_position;
     position_demand_ = clamp_i32(commanded_position);
-    velocity_offset_cps_ = static_cast<double>(ctx.od->get_i32(0x60B1U, 0U)) * scale;
-    torque_offset_ = ctx.od->get_i16(0x60B2U, 0U);
+    const auto od_u16_or_zero = [&ctx](uint16_t idx, uint8_t sub) -> uint16_t {
+        return ctx.od->find_entry(idx, sub) == nullptr ? 0U : ctx.od->get_u16(idx, sub);
+    };
+    const uint16_t vff_source = od_u16_or_zero(0x2001U, 0x14U);
+    const uint16_t vff_gain = od_u16_or_zero(0x2001U, 0x15U);
+    velocity_offset_cps_ = 0.0;
+    if (vff_source == 5U && vff_gain > 0U) {
+        velocity_offset_cps_ =
+            static_cast<double>(ctx.od->get_i32(0x60B1U, 0U)) * scale *
+            (static_cast<double>(vff_gain) / 1000.0);
+        if ((polarity & 0x40U) != 0U) velocity_offset_cps_ = -velocity_offset_cps_;
+    }
+    const uint16_t tff_source = od_u16_or_zero(0x2001U, 0x17U);
+    const uint16_t tff_gain = od_u16_or_zero(0x2001U, 0x18U);
+    torque_offset_ = 0;
+    if (tff_source == 5U && tff_gain > 0U) {
+        torque_offset_ = static_cast<int16_t>(std::clamp(
+            std::round(static_cast<double>(ctx.od->get_i16(0x60B2U, 0U)) *
+                       static_cast<double>(tff_gain) / 1000.0),
+            -4000.0, 4000.0));
+    }
     const double motor_target = commanded_position * scale;
 
     // Torque telemetry is a per-cycle observation, not a latched historical

@@ -978,6 +978,36 @@ TEST_CASE("SAFEOP/OP SM re-enable validates the complete candidate and rolls bac
     CHECK(esc.al_status_code() != sim::al_status::kNoError);
     CHECK_EQ(esc.read_sm(2).activate & 0x01U, 0U);  // rolled back to disabled state
     CHECK(esc.al_state() == sim::AlState::Op);     // no state change on this write
+
+    // A single wide datagram that both changes an unrelated register and
+    // re-enables an invalid SM must roll back the whole overwritten image when
+    // the candidate is rejected (not just the 0x0800 block).
+    {
+        OneAxisRig wide;
+        REQUIRE(wide.configure_process_fmmus());
+        REQUIRE(wide.master->request_al_state(0x1001U, sim::AlState::SafeOp));
+        REQUIRE(wide.master->request_al_state(0x1001U, sim::AlState::Op));
+        auto& wesc = wide.bus.slave(0).esc;
+        for (const uint16_t activate_addr : {uint16_t{0x0806U}, uint16_t{0x080EU},
+                                             uint16_t{0x0816U}, uint16_t{0x081EU}}) {
+            CHECK_EQ(*wide.master->fpwr(0x1001U, activate_addr, off), 1U);
+        }
+        CHECK_EQ(*wide.master->fpwr(0x1001U, 0x0810U, zero_start), 1U);
+        CHECK_EQ(*wide.master->fpwr(0x1001U, 0x0812U, giant_len), 1U);
+        std::vector<uint8_t> wide_write(0x0816U - 0x0680U + 1U, 0U);
+        for (std::size_t i = 0; i < wide_write.size(); ++i) {
+            wide_write[i] = wesc.read_u8(static_cast<uint16_t>(0x0680U + i));
+        }
+        const uint16_t register_before = wesc.read_u16(0x0680U);
+        proto::write_u16_le(wide_write.data(), 0x1234U);
+        wide_write.back() = 1U;
+        auto result = wide.master->fpwr(0x1001U, 0x0680U, wide_write);
+        REQUIRE(result.has_value());
+        CHECK_EQ(*result, 0U);
+        CHECK(wide.bus.slave(0).esc.al_error());
+        CHECK_EQ(wide.bus.slave(0).esc.read_u16(0x0680U), register_before);
+        CHECK_EQ(wesc.read_sm(2).activate & 0x01U, 0U);
+    }
 }
 
 int main() {

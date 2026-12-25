@@ -17,12 +17,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(CheckCXXSourceCompiles)
 set(CMAKE_REQUIRED_QUIET TRUE)
 check_cxx_source_compiles(
-    "#include <span>\nint main() { std::span<int> s; (void)s; return 0; }"
-    SIMUCAT_COMPILER_HAS_SPAN)
-if(NOT SIMUCAT_COMPILER_HAS_SPAN)
+    "#include <charconv>\n#include <span>\nint main() { std::span<int> s; double d = 0; const char t[] = \"1.5\"; auto r = std::from_chars(t, t + 3, d); (void)s; (void)r; return 0; }"
+    SIMUCAT_COMPILER_CXX20_OK)
+if(NOT SIMUCAT_COMPILER_CXX20_OK)
     message(FATAL_ERROR
-        "SimuCAT requires a C++20 compiler with <span> "
-        "(GCC 10+/Clang 11+ recommended; Ubuntu 20.04 GCC 9 is unsupported)")
+        "SimuCAT requires C++20 <span> plus floating-point std::from_chars "
+        "(GCC 11+/Clang 14+; GCC 10 and Ubuntu 20.04 GCC 9 are unsupported)")
 endif()
 
 include(GNUInstallDirs)
