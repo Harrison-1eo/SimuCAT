@@ -185,6 +185,10 @@ here.
 - Phase 1 supports only mode 8 (CSP), the Lexium 18ME-style servo model and the
   stop-option subset above; PP/PV/PT/HM/CSV/CST and topology features listed
   as Phase 2 remain roadmap items.
+- `TopologyLoader` applies `bus.cycle_time_us` to every ESC during `on_init`
+  (1C32/1C33 and the DC timebase share this value).  After `build_bus` a master
+  therefore need not write 0x09A0 again to pass the `require_dc_sync0` OP gate;
+  it still owns start/offset/activation through its normal DC sequence.
 - The SII parser validates the Phase 1 Lexium 18ME profile: standard
   0x1600..0x17FF RxPDO / 0x1A00..0x1BFF TxPDO indices, enabled process SMs in
   0x1000..0x5000, and a non-zero SM default size.  Generic EtherCAT devices

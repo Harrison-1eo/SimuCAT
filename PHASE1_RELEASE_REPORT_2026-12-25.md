@@ -1,7 +1,8 @@
 # SimuCAT Phase 1 加固与复审交付报告（2026-12-25）
 
 基线：`phase1-hardening` 的 `97b48dc`。复审迭代提交：
-`5278943` → `1a175d0` → `5a55a0b`（后续文档提交以 `git log` 为准）。
+`5278943` → `1a175d0` → `5a55a0b` → `b37a185` → `61c9063` → `90f21fa`
+（后续文档提交以 `git log` 为准）。
 本文件取代 `PHASE1_REVIEW_2026-12-25.md` 中“当前仍不可发布”的结论；后者保留为
 首轮审查证据和原始行号记录。
 
@@ -109,6 +110,14 @@ RK3588 实机无使能发现；可以在明确列出的 Phase 1 范围内视为�
   peer（默认推荐）路径已修。TAP/veth 的真实内核权限相关压力/超时未做。
 - 真实实机 `--hold/--step` 今天上午已完成；本次仅复跑无使能发现，未再次
   运动。没有声称硬实时或安全认证。
+- TopologyLoader 会在 `on_init` 将 YAML 的 `cycle_time_us` prefill 到 ESC
+  0x09A0（这是让 1C32/1C33 与 DC 时基一致的必要修复）。因此 master 即使不
+  显式写 09A0，在其它 DC 条件满足时也可进 OP；这是以 topology 作为配置
+  来源的明确行为，不再要求“必须先写 09A0”这一额外 token。README 的 125us/
+  容差段落和测试体现了这一点。
+- 手册 2013:1A/1B/1E 与官方 V001 ESI 不一致，记录仍按 ESI 的 0..19 形状；
+  2013:04 按手册改为 RW。605C 的 DB 保持物理语义/enable-jump 厂家码等仍
+  只是运动学近似或源冲突，README 已写明，不作硬件真值声明。
 
 ## 审查轨迹
 
@@ -118,5 +127,11 @@ RK3588 实机无使能发现；可以在明确列出的 Phase 1 范围内视为�
   共报出新 SM re-enable bypass、per-slave latch、cycle_time 1C32 不同步、
   DI4/5 探针映射、125us、2013/2004 metadata 等，均已在 5a55a0b 及后续修复。
 - 第三轮：在 5a55a0b 上再次派 2 个全新 subagent 复审（core+manual、
-  release+transport），结果用于最终发布判定；若报告有新增阻断，以修订提交
-  和最终对话为准。
+  release+transport）。release/transport 报告 1 个新 P2（125us 零运动假绿）
+  和若干残留；core/manual 报告同一 125us 假绿（列为 P1）、SM wide-datagram
+  非原子回滚、60B1/B2 未按 C01 门控、inactive→active 的过期 start、2013:04
+  等。可复现的假绿/回滚/门控项已在 b37a185、61c9063、90f21fa 修复：
+  125us 必须实际位移，C01.13/14/16/17 门控与 607E bit6，wide write 整段回滚，
+  过期 start 不再激活/调度，2013:04 RW，CMake gate 增测浮点 from_chars。
+  剩余 source conflict / 设计边界见下节及 README。最终再次通过 Release 14/14 与
+  ASan/UBSan 14/14。
