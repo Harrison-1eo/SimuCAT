@@ -1,9 +1,14 @@
 #include "simucat/esi/xml_dom.hpp"
 
+#include <array>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <fcntl.h>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace simucat::esi {
 
@@ -461,6 +466,10 @@ private:
                 error = "Duplicate attribute '" + attr_name + "' in <" + node.name + ">";
                 return false;
             }
+            if (node.attributes.size() >= 256U) {
+                error = "Maximum XML attribute count per element exceeded";
+                return false;
+            }
             skip_ws();
             if (peek() != '=') {
                 error = "Expected '=' after attribute '" + attr_name + "' in <" + node.name + ">";
@@ -640,29 +649,52 @@ XmlParseResult XmlParser::parse_string(std::string_view xml) {
 }
 
 XmlParseResult XmlParser::parse_file(const std::string& filepath) {
-    std::ifstream ifs(filepath);
-    if (!ifs.is_open()) {
+    // Validate the opened inode rather than the pathname to close the
+    // is-regular-file -> open race (FIFO blocking, symlink swap, unbounded
+    // read).
+    const int fd = ::open(filepath.c_str(), O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
         XmlParseResult res;
         res.ok = false;
         res.error = "Failed to open XML file: " + filepath;
         return res;
     }
-    ifs.seekg(0, std::ios::end);
-    const std::streamoff input_size = ifs.tellg();
-    if (input_size < 0 || input_size > static_cast<std::streamoff>(8U * 1024U * 1024U)) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
         XmlParseResult res;
-        res.error = "XML file exceeds the 8 MiB limit or cannot be sized";
+        res.ok = false;
+        res.error = "XML path is not a regular file: " + filepath;
         return res;
     }
-    ifs.seekg(0, std::ios::beg);
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    if (ifs.bad()) {
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > 8ULL * 1024ULL * 1024ULL) {
+        ::close(fd);
         XmlParseResult res;
-        res.error = "Failed while reading the XML file";
+        res.error = "XML file exceeds the 8 MiB limit";
         return res;
     }
-    return parse_string(oss.str());
+    std::string content;
+    std::array<char, 65536U> buf{};
+    for (;;) {
+        const ssize_t n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            XmlParseResult res;
+            res.error = "Failed while reading the XML file";
+            return res;
+        }
+        if (n == 0) break;
+        if (content.size() + static_cast<std::size_t>(n) > 8ULL * 1024ULL * 1024ULL) {
+            ::close(fd);
+            XmlParseResult res;
+            res.error = "XML file exceeds the 8 MiB limit";
+            return res;
+        }
+        content.append(buf.data(), static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    return parse_string(content);
 }
 
 }  // namespace simucat::esi

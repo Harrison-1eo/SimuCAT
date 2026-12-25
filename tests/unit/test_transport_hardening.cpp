@@ -221,6 +221,43 @@ TEST_CASE("UDP raw mode keeps a ready frame for every undersized buffer") {
     CHECK(receiver.last_error().empty());
 }
 
+TEST_CASE("UDP fixed peer drops an oversized outsider before measuring size") {
+    sim::UdpTransport receiver;
+    REQUIRE(receiver.open("127.0.0.1", 0U, "", 0U, true, true));
+    sim::UdpTransport sender;
+    REQUIRE(sender.open("127.0.0.1", 0U, "127.0.0.1", receiver.bound_port()));
+    std::array<uint8_t, 20> first{};
+    REQUIRE(sender.send_frame(first));
+    std::array<uint8_t, 1514> rx{};
+    auto pinned = receiver.recv_frame(rx, 300);
+    REQUIRE(pinned.has_value());
+
+    // Send a >1514-byte UDP datagram from a different source port.  The
+    // public send_frame correctly refuses illegal Ethernet sizes, so use an
+    // ordinary UDP socket as the hostile sender.
+    const int attacker_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    REQUIRE(attacker_fd >= 0);
+    sockaddr_in dest{};
+    dest.sin_family = AF_INET;
+    dest.sin_port = htons(receiver.bound_port());
+    REQUIRE(::inet_pton(AF_INET, "127.0.0.1", &dest.sin_addr) == 1);
+    std::array<uint8_t, 2000> oversized{};
+    REQUIRE(::sendto(attacker_fd, oversized.data(), oversized.size(), 0,
+                     reinterpret_cast<sockaddr*>(&dest), sizeof(dest)) ==
+            static_cast<ssize_t>(oversized.size()));
+    ::close(attacker_fd);
+    CHECK(!receiver.recv_frame(rx, 300).has_value());  // consumed and dropped
+    CHECK_EQ(receiver.last_errno(), 0);
+
+    std::array<uint8_t, 60> legit{};
+    legit[14] = 0x5AU;  // first UDP payload byte after the stripped Ethernet header
+    REQUIRE(sender.send_frame(legit));
+    auto got = receiver.recv_frame(rx, 300);
+    REQUIRE(got.has_value());
+    CHECK_EQ(*got, legit.size());
+    CHECK_EQ(rx[14], static_cast<uint8_t>(0x5AU));  // strip mode prepends the Ethernet header
+}
+
 TEST_CASE("UDP strip mode keeps a ready frame for a larger buffer after EMSGSIZE") {
     sim::UdpTransport receiver;
     REQUIRE(receiver.open("127.0.0.1", 0U, "", 0U, true, true));

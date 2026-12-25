@@ -81,19 +81,27 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i <= 3; ++i) {
         if (ec_slave[i].eep_man != 0x00000BC6U ||
             ec_slave[i].eep_id != 0x00096041U ||
-            ec_slave[i].eep_rev != 0x00000001U ||
-            ec_slave[i].Obytes != 12U || ec_slave[i].Ibytes != 28U) {
+            ec_slave[i].eep_rev != 0x00000001U) {
             fprintf(stderr,
-                    "[SOEM-Lexium3] Refusing acceptance: unexpected identity/PDO on slave %d "
-                    "(vendor=0x%08X product=0x%08X rev=0x%08X O=%u I=%u)\n",
-                    i, ec_slave[i].eep_man, ec_slave[i].eep_id, ec_slave[i].eep_rev,
-                    (unsigned)ec_slave[i].Obytes, (unsigned)ec_slave[i].Ibytes);
+                    "[SOEM-Lexium3] Refusing acceptance: unexpected identity on slave %d "
+                    "(vendor=0x%08X product=0x%08X rev=0x%08X)\n",
+                    i, ec_slave[i].eep_man, ec_slave[i].eep_id, ec_slave[i].eep_rev);
             ec_close();
             return 1;
         }
     }
 
     ec_config_map(&io_map);
+    for (int i = 1; i <= 3; ++i) {
+        if (ec_slave[i].Obytes != 12U || ec_slave[i].Ibytes != 28U) {
+            fprintf(stderr,
+                    "[SOEM-Lexium3] Refusing acceptance: unexpected PDO size on slave %d "
+                    "(O=%u I=%u)\n", i, (unsigned)ec_slave[i].Obytes,
+                    (unsigned)ec_slave[i].Ibytes);
+            ec_close();
+            return 1;
+        }
+    }
     ec_configdc();
 
     /* Configure 1 ms DC SYNC0 on all slaves */

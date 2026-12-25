@@ -576,14 +576,41 @@ void TopologyGraph::serve_transport(ITransport& transport, std::atomic<bool>& st
     while (!stop_flag.load(std::memory_order_relaxed) && transport.is_open()) {
         step_now();
         auto n = transport.recv_frame(rx_buf, poll_timeout_ms);
+        if (!n.has_value()) {
+            const std::string recv_error = transport.last_error();
+            if (!recv_error.empty()) {
+                const int recv_errno = transport.last_errno();
+                if (recv_errno == EMSGSIZE || recv_errno == EINTR || recv_errno == EAGAIN ||
+                    recv_errno == EWOULDBLOCK) {
+                    // Oversized/dropped datagram or interrupted wait: a normal
+                    // transport condition, not a reason to tear down the bus.
+                    transport.clear_last_error();
+                } else {
+                    last_error_ = "transport receive failed: " + recv_error;
+                    break;
+                }
+            }
+        } else {
+            transport.clear_last_error();
+        }
         if (n.has_value() && *n >= proto::kEthHeaderSize + proto::kEcatHeaderSize) {
             auto frame_span = std::span<uint8_t>(rx_buf.data(), *n);
             if (proto::FrameView::is_ethercat_frame(frame_span)) {
                 if (process_frame(frame_span)) {
                     if (!transport.send_frame(frame_span)) {
                         send_errors_.fetch_add(1U, std::memory_order_relaxed);
-                        last_error_ = "send_frame failed";
-                        break;  // do not silently lose another response frame
+                        const int send_errno = transport.last_errno();
+                        if (send_errno == EAGAIN || send_errno == EWOULDBLOCK ||
+                            send_errno == EINTR) {
+                            // A saturated socket is transient; a master will
+                            // retry, and the service must remain alive.
+                            transport.clear_last_error();
+                        } else {
+                            const std::string detail = transport.last_error();
+                            last_error_ = detail.empty() ? "send_frame failed"
+                                                         : "send_frame failed: " + detail;
+                            break;
+                        }
                     }
                 }
                 if (pcap_write_errors_.load(std::memory_order_relaxed) !=

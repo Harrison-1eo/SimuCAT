@@ -88,11 +88,11 @@ if [ "$READY" -ne 1 ] || ! kill -0 "$SIM_PID" 2>/dev/null; then
 fi
 
 SOEM_PREFIX="${SOEM_PREFIX:-/usr/local}"
-SOEM_INCLUDE_DIR="${SOEM_INCLUDE_DIR:-$SOEM_PREFIX/include}"
+SOEM_INCLUDE_DIR="${SOEM_INCLUDE_DIR:-$SOEM_PREFIX/include/soem}"
 SOEM_LIB_DIR="${SOEM_LIB_DIR:-$SOEM_PREFIX/lib}"
 SLAVEINFO="${SLAVEINFO:-$SOEM_PREFIX/bin/slaveinfo}"
 CC_BIN="${CC:-gcc}"
-if [ ! -f "$SOEM_INCLUDE_DIR/soem/ethercat.h" ]; then
+if [ ! -f "$SOEM_INCLUDE_DIR/ethercat.h" ]; then
     echo "[L3] SOEM headers not found under SOEM_INCLUDE_DIR=$SOEM_INCLUDE_DIR;" \
          "set SOEM_PREFIX/SOEM_INCLUDE_DIR (SOEM v1.4.0 is tested)." >&2
     exit 1

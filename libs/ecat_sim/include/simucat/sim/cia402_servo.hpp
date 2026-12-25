@@ -193,6 +193,8 @@ private:
     bool following_error_warning_ = false;
     int32_t position_demand_ = 0;
     int16_t torque_demand_ = 0;
+    double velocity_offset_cps_ = 0.0;
+    int16_t torque_offset_ = 0;
 
     bool just_entered_op_enabled_ = false;
     bool brake_released_ = true;

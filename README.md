@@ -56,9 +56,14 @@ here.
     process-data SyncManagers, byte- and bit-level FMMU mapping, process-data
     watchdog, PDI watchdog, SII read/write/reload, DC port timestamps, FRMW
     drift correction, SYNC0 and SYNC1.  FreeRun events are coalesced at frame
-    boundary; active FMMUs are revalidated before every logical access.  SM/FMMU
-    configuration is immutable in SAFEOP/OP, ranges and aliases are validated,
-    and Reload is blocked while process data is active.
+    boundary; active FMMUs are revalidated before every logical access.  A
+    SyncManager's Start/Length/Control bytes are write-protected while that
+    SyncManager is enabled (disable -> edit -> enable is supported); FMMU
+    configuration remains immutable in SAFEOP/OP, ranges and aliases are
+    validated, and Reload (0x0400, not the reserved 0x0300) is blocked while
+    process data is active.  0x0900 timestamp latching through FPWR/APWR and
+    direct 0x0910 time writes are accepted; 0x0990 / 0x0984 reflect the live
+    SYNC0 schedule/first-pulse state.
   - `MailboxRouter` / `CoeEngine`: CoE SDO Expedited, Normal and Segmented
     transfers, Complete Access, SDO Information (ODList/ObjDesc/EntryDesc)
     with multi-fragment responses, dynamic PDO assignment/mapping validation
@@ -72,19 +77,26 @@ here.
   - `Cia402ServoDevice`: LXM18ME-style CSP model with the CiA 402 power state
     machine, user-unit position/velocity/following-error telemetry, gear-ratio
     scaling for position, velocity, acceleration/deceleration and limits,
-    soft/hard limits, following-error window/timeout, first-enable jump
-    protection and brake release/engage delays.  CSP acceleration limits come
-    from the YAML servo configuration and are gear-scaled; 60C5h/60C6h remain
-    exposed as UDINT compatibility objects for unimplemented profile modes.
+    soft/hard limits (soft-limit violation faults by default; hard limits are
+    directional warnings and clamp only that direction), following-error
+    window/timeout, first-enable jump protection and brake release/engage
+    delays.  CSP acceleration limits come from the YAML servo configuration and
+    are gear-scaled; 60C5h/60C6h remain exposed as UDINT compatibility objects
+    for unimplemented profile modes.  605Ch disable-operation options -4/-2/1
+    ramp stop and -3/-1/0 stop immediately; the unsupported 6084/609Ah ramp is
+    conservatively approximated by 6085h.  60B0h/60B1h/60B2h offsets and the
+    607Eh bit-7 CSP position polarity are applied.
     Directional/absolute torque limits (60E0h/60E1h/6072h), 60FEh logical
-    digital outputs (DO1..DO3 bits), implemented quick-stop/fault-reaction
-    option codes and two-channel touch probes (60B8h..60BDh, 60D5h..60D8h with
-    injectable DI4/DI5 edges) are modeled.  `6502h` advertises only CSP
+    digital outputs (DO1..DO3 bits, gated by manual extension 2004h:5Ah == 2),
+    implemented quick-stop/fault-reaction option codes and two-channel touch
+    probes (60B8h..60BDh, 60D5h..60D8h with injectable DI4/DI5 edges, also
+    visible at 60FDh bits 19/20) are modeled.  6062h/6063h/60FCh/6074h are
+    coherent demand/actual feedback objects.  `6502h` advertises only CSP
     (`0x80`, CiA 402 bit 7); other drive modes remain Phase 2.  `1C32h`/`1C33h`
     expose the configured cycle time and DC sync mode, `2013h:06` (`C13.05`)
-    and `203Fh` (`uint16` manufacturer error code) are available to real
-    masters.  This remains a kinematic model with an acceleration-based torque
-    proxy, not a motor/inertia physics model.
+    and `203Fh` (32-bit manufacturer diagnostic code, plus 603Fh/1001h) are
+    available to real masters.  This remains a kinematic model with an
+    acceleration-based torque proxy, not a motor/inertia physics model.
   - `TopologyGraph` / `TopologyLoader`: strict, transactional 3-axis
     daisy-chain loader, 4-port forwarding graph with an iterative (stack-safe)
     traversal, cycle guards, DC path-specific propagation delay, wire delays
@@ -153,9 +165,16 @@ here.
   not safe for concurrent callers.
 - Quick-stop 605Ah supports 0/2/3/6/7; fault-reaction 605Eh supports -5..4.
   Options needing the unmodeled 6084/609A HM ramp (605A 1/5, 605E -2/1) and
-  other unsupported codes are rejected with 06090030.  Complete Access on the
-  sparse/bit-packed 1C32h/1C33h/2013h records is rejected with 06040043;
-  ordinary single-subindex SDO access and the supported dense records work.
+  other unsupported codes are rejected with 06090030.  Complete Access on
+  sparse/bit-packed 1C32h/1C33h is rejected with 06040043; 2013h is now a
+  dense 19-subitem record, so its Complete Access image is accepted and its
+  sub0 count is exact.  Ordinary single-subindex SDO access works.
+- 605Dh (halt option) is not modeled because the manual's mode/table wording
+  conflicts with the CSP register description; CSP controlword bit8 is not used.
+  `607Eh` implements only the CSP-relevant bit7; bits6/5 belong to velocity and
+  torque modes that are otherwise outside Phase 1.  Soft-limit code 8612h has no
+  documented manufacturer equivalent in this manual revision and is marked as
+  a SimuCAT extension; 203Fh supplies the documented manufacturer diagnostic.
 - Phase 1 supports only mode 8 (CSP), the Lexium 18ME-style servo model and the
   stop-option subset above; PP/PV/PT/HM/CSV/CST and topology features listed
   as Phase 2 remain roadmap items.

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 
 #include "simucat/proto/endian.hpp"
@@ -224,9 +225,13 @@ std::optional<uint32_t> MiniMaster::read_sii_u32(uint16_t station_addr, uint16_t
     auto wkc = fpwr(station_addr, 0x0502U, cmd);
     if (!wkc || *wkc != 1U) return std::nullopt;
 
-    // Poll until not busy (bit 15 == 0)
+    // Poll until not busy (bit 15 == 0), bounded by one caller-level timeout
+    // rather than multiplying recv_timeout_ms by 20 per SII word.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(0, recv_timeout_ms_));
     bool ready = false;
     for (int tries = 0; tries < 20; ++tries) {
+        if (recv_timeout_ms_ > 0 && std::chrono::steady_clock::now() >= deadline) break;
         std::array<uint8_t, 2> st{};
         auto rwkc = fprd(station_addr, 0x0502U, st);
         if (!rwkc || *rwkc != 1U) return std::nullopt;
@@ -331,9 +336,13 @@ bool MiniMaster::send_mailbox_req(uint16_t station_addr,
 std::optional<std::vector<uint8_t>> MiniMaster::recv_mailbox_resp(uint16_t station_addr,
                                                                   uint16_t sm1_addr,
                                                                   uint16_t sm1_size) {
-    // Poll SM1 Status register (0x080D) bit 3 (0x08 = Mailbox Full)
+    // Poll SM1 Status register (0x080D) bit 3 (0x08 = Mailbox Full), bounded
+    // by one overall timeout instead of 32 times the per-transaction timeout.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(0, recv_timeout_ms_));
     bool ready = false;
     for (int i = 0; i < 32; ++i) {
+        if (recv_timeout_ms_ > 0 && std::chrono::steady_clock::now() >= deadline) break;
         std::array<uint8_t, 1> st{};
         auto wkc = fprd(station_addr, 0x080DU, st);
         if (wkc && *wkc == 1U && (st[0] & 0x08U) != 0U) {
@@ -363,7 +372,14 @@ std::optional<std::vector<uint8_t>> MiniMaster::recv_mailbox_resp(uint16_t stati
         // duplicate and a replay of any older response, not only the last one.
         // After a peer restart the caller can call reset_mailbox_counters().
         const uint8_t expected = static_cast<uint8_t>((last->second % 7U) + 1U);
-        if (hdr.counter != expected) return std::nullopt;
+        if (hdr.counter != expected) {
+            // The mailbox datagram was already consumed by the FPRD above.
+            // Record the peer's real counter so a single lost/extra response
+            // cannot permanently desynchronise every subsequent SDO forever.
+            // This response is still rejected for the caller as unexpected.
+            last_rx_counter_[station_addr] = hdr.counter;
+            return std::nullopt;
+        }
     }
     last_rx_counter_[station_addr] = hdr.counter;
     return std::vector<uint8_t>(buf.begin() + static_cast<std::ptrdiff_t>(kMailboxHeaderSize),

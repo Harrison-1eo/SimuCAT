@@ -45,6 +45,10 @@ expect_status 2 "$BIN" run --transport unix --port 123
 expect_status 2 "$BIN" demo-lexium3 --cycles 49
 expect_status 2 "$BIN" demo-lexium3 --cycles 50 --cycles 60
 expect_status 2 "$BIN" demo-lexium3 --pcap-max-bytes nope
+expect_status 2 "$BIN" demo-lexium3 --cycles 0x32
+expect_status 2 "$BIN" demo-lexium3 --cycles ' 50'
+expect_status 2 "$BIN" demo-lexium3 --pcap-max-bytes 100
+expect_status 2 "$BIN" run --transport udp --bind '' --allow-unauthenticated --topology "$TMP/missing.yaml"
 expect_status 0 "$BIN" run --help
 grep -q -- '--peer-ip' "$TMP/stdout" || fail "run --help does not document --peer-ip"
 grep -q -- '--pcap-max-bytes' "$TMP/stdout" || fail "run --help does not document --pcap-max-bytes"
@@ -147,6 +151,17 @@ printf 'KEEP' >"$TMP/existing.bin"
 expect_status 1 "$BIN" sii-compile --esi "$ROOT/devices/esi/lexium18me_reference.xml" \
     --out "$TMP/existing.bin"
 [ "$(cat "$TMP/existing.bin")" = "KEEP" ] || fail "sii-compile overwrote existing output"
+
+# Even explicit --force must not overwrite the input file (aliases/hardlinks
+# resolve to the same inode).
+cp "$ROOT/devices/esi/lexium18me_reference.xml" "$TMP/self-source.xml"
+expect_status 1 "$BIN" sii-compile --esi "$TMP/self-source.xml" \
+    --out "$TMP/self-source.xml" --force
+grep -q '<EtherCATInfo' "$TMP/self-source.xml" || fail "self-output destroyed ESI input"
+cp "$ROOT/devices/topologies/lexium18me_3axis_csp.yaml" "$TMP/self-topology.yaml"
+expect_status 2 "$BIN" demo-lexium3 --topology "$TMP/self-topology.yaml" \
+    --pcap "$TMP/self-topology.yaml" --force --cycles 50
+grep -q '^name:' "$TMP/self-topology.yaml" || fail "pcap output destroyed topology input"
 
 # A 255-byte final basename must work; the atomic temp name stays short.
 LONGDIR="$TMP/longnames"

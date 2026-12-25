@@ -135,7 +135,10 @@ bool PcapRecorder::open_atomic(const std::string& filepath,
                                bool overwrite,
                                uint64_t max_bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
-    (void)close_locked();
+    if (!close_locked()) {
+        // Do not silently discard the previous capture's publication error.
+        return false;
+    }
     error_.clear();
     warning_.clear();
     quota_reached_.store(false, std::memory_order_release);
@@ -407,10 +410,13 @@ std::string PcapRecorder::stop_reason() const {
 
 bool PcapRecorder::write_packet(uint64_t timestamp_ns, std::span<const uint8_t> frame) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!file_ || frame.empty()) {
+    if (!file_) {
         error_ = "PCAP recorder is not open";
         return false;
     }
+    // An empty caller-provided frame is an argument error, not a fatal file
+    // error: returning false must not poison a valid capture's pending close.
+    if (frame.empty()) return false;
     if (quota_reached_.load(std::memory_order_acquire)) return true;
     if (timestamp_ns < last_timestamp_ns_) {
         timestamp_ns = last_timestamp_ns_;

@@ -1,10 +1,14 @@
 #include "simucat/sim/topology_loader.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -12,6 +16,8 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "simucat/esi/esi_model.hpp"
 #include "simucat/sii/sii_compiler.hpp"
@@ -375,6 +381,13 @@ void validate_slave(const TopologySlaveSpec& sp, const std::string& where) {
     check_u32_parameter(cfg.max_acceleration_cps2, "max_acceleration_cps2");
     check_u32_parameter(cfg.max_deceleration_cps2, "max_deceleration_cps2");
     check_u32_parameter(cfg.quick_stop_decel_cps2, "quick_stop_decel_cps2");
+    if (!std::isfinite(sp.clock_drift_ppm) || sp.clock_drift_ppm < -10000.0 ||
+        sp.clock_drift_ppm > 10000.0) {
+        throw std::invalid_argument(where + ": clock_drift_ppm must be finite and within +/-10000");
+    }
+    if (cfg.gear_motor_revs == 0U || cfg.gear_shaft_revs == 0U) {
+        throw std::invalid_argument(where + ": gear ratio components must be non-zero");
+    }
     if (cfg.enable_soft_limits && cfg.soft_limit_min >= cfg.soft_limit_max) {
         throw std::invalid_argument(where + ": soft_limit_min must be less than soft_limit_max");
     }
@@ -497,35 +510,47 @@ std::uint64_t estimated_esi_file_bytes(const esi::EsiFile& file) noexcept {
 }  // namespace
 
 TopologyLoadResult TopologyLoader::parse_file(const std::string& yaml_path) {
-    std::error_code regular_error;
-    if (!std::filesystem::is_regular_file(yaml_path, regular_error)) {
-        TopologyLoadResult res;
-        res.error = "Topology YAML path is not a regular file: " + yaml_path;
-        return res;
-    }
-    std::ifstream ifs(yaml_path);
-    if (!ifs.is_open()) {
-        TopologyLoadResult res;
+    TopologyLoadResult res;
+    // Open once and validate the opened inode with fstat.  The earlier
+    // is_regular_file -> ifstream sequence could be raced with a FIFO (block)
+    // or an ever-growing file (read past the 8 MiB budget).
+    const int fd = ::open(yaml_path.c_str(), O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
         res.error = "Failed to open topology YAML file: " + yaml_path;
         return res;
     }
-    ifs.seekg(0, std::ios::end);
-    const std::streamoff input_size = ifs.tellg();
-    if (input_size < 0 || input_size > static_cast<std::streamoff>(8U * 1024U * 1024U)) {
-        TopologyLoadResult res;
-        res.error = "Topology YAML exceeds the 8 MiB limit or cannot be sized";
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        res.error = "Topology YAML path is not a regular file: " + yaml_path;
         return res;
     }
-    ifs.seekg(0, std::ios::beg);
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    if (ifs.bad()) {
-        TopologyLoadResult res;
-        res.error = "Failed while reading topology YAML file: " + yaml_path;
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > 8ULL * 1024ULL * 1024ULL) {
+        ::close(fd);
+        res.error = "Topology YAML exceeds the 8 MiB limit";
         return res;
     }
+    std::string content;
+    std::array<char, 65536U> buf{};
+    for (;;) {
+        const ssize_t n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            res.error = "Failed while reading topology YAML file: " + yaml_path;
+            return res;
+        }
+        if (n == 0) break;
+        if (content.size() + static_cast<std::size_t>(n) > 8ULL * 1024ULL * 1024ULL) {
+            ::close(fd);
+            res.error = "Topology YAML exceeds the 8 MiB limit";
+            return res;
+        }
+        content.append(buf.data(), static_cast<std::size_t>(n));
+    }
+    ::close(fd);
     const std::string base_dir = std::filesystem::path(yaml_path).parent_path().string();
-    return parse_string(oss.str(), base_dir);
+    return parse_string(content, base_dir);
 }
 
 TopologyLoadResult TopologyLoader::parse_string(const std::string& yaml_text,
@@ -1058,7 +1083,10 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
             std::nullopt,
             prepared[i].sii);
         node.esc.set_require_dc_sync0_for_op(cfg.slaves[i].require_dc_sync0);
-        node.esc.set_clock_drift_ppm(cfg.slaves[i].clock_drift_ppm);
+        if (!node.esc.set_clock_drift_ppm(cfg.slaves[i].clock_drift_ppm)) {
+            error_out = "invalid clock_drift_ppm for slave '" + cfg.slaves[i].name + "'";
+            return false;
+        }
         std::string why;
         if (!verify_applied_sii(node, prepared[i], why)) {
             error_out = "Preflight SII application failed for slave '" +
@@ -1078,7 +1106,10 @@ bool TopologyLoader::build_bus(const TopologyConfig& cfg, TopologyGraph& bus,
             std::optional<esi::EsiDevice>(*prepared[i].esi),
             prepared[i].sii);
         node.esc.set_require_dc_sync0_for_op(cfg.slaves[i].require_dc_sync0);
-        node.esc.set_clock_drift_ppm(cfg.slaves[i].clock_drift_ppm);
+        if (!node.esc.set_clock_drift_ppm(cfg.slaves[i].clock_drift_ppm)) {
+            error_out = "invalid clock_drift_ppm for slave '" + cfg.slaves[i].name + "'";
+            return false;
+        }
         std::string why;
         if (!verify_applied_sii(node, prepared[i], why)) {
             error_out = "SII application failed for slave '" + prepared[i].node_name +

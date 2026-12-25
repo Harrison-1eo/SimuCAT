@@ -94,6 +94,8 @@ void Cia402ServoDevice::on_init(DeviceContext& ctx) {
     following_error_warning_ = false;
     position_demand_ = cfg_.initial_position;
     torque_demand_ = 0;
+    velocity_offset_cps_ = 0.0;
+    torque_offset_ = 0;
     just_entered_op_enabled_ = false;
     brake_released_ = (cfg_.brake_release_ms <= 0.0);
     brake_engaging_ = false;
@@ -473,7 +475,17 @@ void Cia402ServoDevice::populate_object_dictionary(CoeObjectDict& od) {
     od.add_u32(0x6091U, 1U, "Motor revolutions", cfg_.gear_motor_revs, OdAccess::RO, false, false);
     od.add_u32(0x6091U, 2U, "Shaft revolutions", cfg_.gear_shaft_revs, OdAccess::RO, false, false);
 
+    od.add_u8(0x607EU, 0U, "Polarity", 0U, OdAccess::RW, true, false);
+    od.add_i32(0x60B0U, 0U, "Position offset", 0, OdAccess::RW, true, false);
+    od.add_i32(0x60B1U, 0U, "Velocity offset", 0, OdAccess::RW, true, false);
     od.add_i16(0x60B2U, 0U, "Torque offset", 0, OdAccess::RW, true, false);
+    if (auto* torque_offset = od.find_entry(0x60B2U, 0U)) {
+        torque_offset->on_write = [](std::span<const uint8_t> data) -> uint32_t {
+            if (data.size() != 2U) return sdo_abort::kDataTypeLengthMismatch;
+            const int16_t value = static_cast<int16_t>(proto::read_u16_le(data.data()));
+            return (value >= -4000 && value <= 4000) ? 0U : sdo_abort::kValueRangeExceeded;
+        };
+    }
     od.add_u16(0x60B8U, 0U, "Touch probe function", 0U, OdAccess::RW, true, false);
     od.add_u16(0x60B9U, 0U, "Touch probe status", 0U, OdAccess::RO, false, true);
     od.add_i32(0x60BAU, 0U, "Touch probe pos1 pos value", 0, OdAccess::RO, false, true);
@@ -968,7 +980,7 @@ void Cia402ServoDevice::update_csp_physics(double motor_target, double scale, do
             std::sqrt(2.0 * a_brake * abs_err + 0.25 * max_dv_brake * max_dv_brake) - 0.5 * max_dv_brake;
         v_rel_des = std::clamp(v_rel_des, -v_brake, v_brake);
     }
-    const double desired_vel = v_ff + v_rel_des;
+    const double desired_vel = v_ff + velocity_offset_cps_ + v_rel_des;
     const double lim_vel = std::clamp(desired_vel, -cfg_.max_velocity_cps, cfg_.max_velocity_cps);
     const double dv = std::clamp(lim_vel - vel_cps_, -a_neg * dt_sec, a_pos * dt_sec);
     const double prev_vel = vel_cps_;
@@ -981,8 +993,11 @@ void Cia402ServoDevice::update_csp_physics(double motor_target, double scale, do
     const double accel = (vel_cps_ - prev_vel) / dt_sec;
     const double torque_ref = accel >= 0.0 ? cfg_.max_acceleration_cps2
                                            : cfg_.max_deceleration_cps2;
+    const double torque_value =
+        (accel / std::max(1.0, torque_ref)) * 1000.0 + static_cast<double>(torque_offset_);
     torque_actual_ = static_cast<int16_t>(
-        std::clamp((accel / std::max(1.0, torque_ref)) * 1000.0, -torque_neg, torque_pos));
+        std::clamp(std::round(torque_value), -static_cast<double>(torque_neg),
+                   static_cast<double>(torque_pos)));
 
     // New actual-position crossing of a software limit is checked after the
     // integration step, matching the manual's feedback-based comparison.
@@ -1073,8 +1088,17 @@ void Cia402ServoDevice::on_cycle_step(double dt_sec, DeviceContext& ctx) {
     }
 
     const int32_t raw_target = ctx.od->get_i32(0x607AU, 0U);
-    position_demand_ = raw_target;
-    const double motor_target = static_cast<double>(raw_target) * scale;
+    const int32_t position_offset = ctx.od->get_i32(0x60B0U, 0U);
+    const uint8_t polarity = ctx.od->get_u8(0x607EU, 0U);
+    double commanded_position = static_cast<double>(raw_target) +
+                                static_cast<double>(position_offset);
+    // Manual 607Eh: bit7 inverts the CSP position command; bits6/5 apply to
+    // velocity/torque modes, which Phase 1 does not implement.
+    if ((polarity & 0x80U) != 0U) commanded_position = -commanded_position;
+    position_demand_ = clamp_i32(commanded_position);
+    velocity_offset_cps_ = static_cast<double>(ctx.od->get_i32(0x60B1U, 0U)) * scale;
+    torque_offset_ = ctx.od->get_i16(0x60B2U, 0U);
+    const double motor_target = commanded_position * scale;
 
     // Torque telemetry is a per-cycle observation, not a latched historical
     // value.  A cycle that does not execute the CSP model (disabled, stopped,
