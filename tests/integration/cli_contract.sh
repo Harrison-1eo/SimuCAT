@@ -86,6 +86,14 @@ expect_status 1 "$BIN" demo-lexium3 --topology "$ROOT/devices/topologies/lexium1
 expect_status 0 "$BIN" demo-lexium3 --topology "$ROOT/devices/topologies/lexium18me_3axis_csp.yaml" \
     --pcap "$TMP/victim.pcap" --force --cycles 50
 [ "$(wc -c < "$TMP/victim.pcap" | tr -d '[:space:]')" -gt 24 ] || fail "forced capture missing"
+# Result summary: per-axis SW/Err/Pos/Cmd/FErr/FErrPeak/SYNC0, a WKC line,
+# per-assertion PASS lines and the overall verdict.  Missing any token fails.
+for summary_field in 'SW=' 'Err=' 'Pos=' 'Cmd=' 'FErr=' 'FErrPeak=' 'SYNC0='; do
+    grep -q "$summary_field" "$TMP/stdout" || fail "demo summary missing $summary_field"
+done
+grep -q '^\[SimuCAT\] WKC=' "$TMP/stdout" || fail "demo summary missing the WKC line"
+grep -q '^  PASS  ' "$TMP/stdout" || fail "demo summary has no PASS assertion lines"
+grep -q '^\[SimuCAT\] RESULT: PASS' "$TMP/stdout" || fail "demo summary has no PASS verdict"
 python3 "$ROOT/tests/integration/verify_pcap.py" "$TMP/victim.pcap" \
     --expected-lrw-wkc 9 --expected-frmw-wkc 3 --min-lrw 40 --min-coe 1 >/dev/null \
     || fail "updated structural PCAP auditor rejected real demo capture"
@@ -125,6 +133,10 @@ sed -e "s#esi: \"../esi/lexium18me_reference.xml\"#esi: \"$ROOT/devices/esi/lexi
     -e 's/following_error_window: 1048576/following_error_window: 4294967295/g' \
     "$ROOT/devices/topologies/lexium18me_3axis_csp.yaml" >"$TMP/relaxed.yaml"
 expect_status 1 "$BIN" demo-lexium3 --topology "$TMP/relaxed.yaml" --cycles 50
+grep -q '^  FAIL  ' "$TMP/stdout" || fail "failing demo printed no FAIL assertion line"
+grep -q '^\[SimuCAT\] RESULT: FAIL' "$TMP/stdout" || fail "failing demo printed no FAIL verdict"
+grep -q '^\[SimuCAT\]\[DIAG\] code=demo_acceptance ' "$TMP/stderr" \
+    || fail "failing demo printed no acceptance diagnostic"
 
 # A failure after the capture was opened must not replace an existing file.
 printf 'OLD-FAIL' >"$TMP/failvictim.pcap"
@@ -377,7 +389,13 @@ SERVICE_PID=""
 [ ! -e "$XDG/simucat.sock" ] || fail "default Unix socket was not removed after shutdown"
 grep -q 'Received signal 15' "$SERVICE_LOG" || fail "signal shutdown was not explicit in the log"
 grep -q 'tx_frames=' "$SERVICE_LOG" || fail "serve diagnostic frame/WKC counters were not printed"
-grep -q 'tx_frames=' "$SERVICE_LOG" || fail "serve diagnostic frame/WKC counters were not printed"
+# The stopped service prints a result summary with the same per-axis tokens
+# as the demo, including the sampled following-error peak.
+grep -q 'Result summary (run)' "$SERVICE_LOG" || fail "run did not print its result summary"
+for summary_field in 'SW=' 'Err=' 'Pos=' 'Cmd=' 'FErr=' 'FErrPeak=' 'SYNC0='; do
+    grep -q "$summary_field" "$SERVICE_LOG" || fail "run summary missing $summary_field"
+done
+grep -q '^\[SimuCAT\] RESULT: PASS' "$SERVICE_LOG" || fail "run summary has no PASS verdict"
 
 # All four documented stop signals use sigaction and return their conventional
 # signal-specific status after cleanup.
@@ -486,5 +504,108 @@ printf 'slaves: [ not valid yaml\n' >"$TMP/hostile/devices/topologies/lexium18me
     cd "$TMP/hostile"
     env -u SIMUCAT_TOPOLOGY "$PREFIX/bin/simucat" demo-lexium3 --cycles 50 >"$TMP/prefix.log" 2>&1
 ) || { cat "$TMP/prefix.log" >&2; fail "installed executable-adjacent topology lost to cwd"; }
+
+# Unified diagnostics: every runtime error is one [SimuCAT][DIAG] line with the
+# same five fields (slave, object, abort, expected, actual); a field that does
+# not apply is printed as '-'.  Free-text errors without those fields fail.
+expect_status 1 "$BIN" demo-lexium3 --topology "$TMP/missing.yaml"
+grep -q '^\[SimuCAT\]\[DIAG\] ' "$TMP/stderr" || fail "runtime error printed no unified diagnostic line"
+for diag_field in ' slave=' ' name=' ' object=' ' abort=' ' expected=' ' actual='; do
+    grep -q -- "$diag_field" "$TMP/stderr" || fail "diagnostic line missing '$diag_field'"
+done
+grep -q 'code=topology_parse' "$TMP/stderr" || fail "diagnostic line missing the failure code"
+grep -q "expected='a valid topology YAML'" "$TMP/stderr" || fail "diagnostic expected field is empty"
+grep -q "actual='[^']" "$TMP/stderr" || fail "diagnostic actual field is empty"
+
+# Untrusted topology text must stay neutralised on diagnostic lines too: an ESC
+# sequence in a slave type is echoed as '?', never as a terminal control byte.
+python3 - "$ROOT" "$TMP" <<'PY'
+import os, sys
+root, tmp = sys.argv[1], sys.argv[2]
+path = os.path.join(root, "devices", "topologies", "lexium18me_3axis_csp.yaml")
+text = open(path, encoding="utf-8").read()
+text = text.replace("../esi/lexium18me_reference.xml",
+                    os.path.join(root, "devices", "esi", "lexium18me_reference.xml"))
+marker = 'type: "cia402_servo"'
+assert marker in text
+text = text.replace(marker, 'type: "evil\x1b[31mtype\x1b[2J"', 1)
+open(os.path.join(tmp, "inject.yaml"), "w", encoding="utf-8").write(text)
+PY
+expect_status 1 "$BIN" demo-lexium3 --topology "$TMP/inject.yaml" --cycles 50
+grep -q '^\[SimuCAT\]\[DIAG\] ' "$TMP/stderr" || fail "injected failure printed no diagnostic"
+grep -q 'evil?\[31mtype' "$TMP/stderr" || fail "diagnostic lost the sanitized untrusted value"
+python3 - "$TMP/stderr" <<'PY' || fail "terminal control byte reached a diagnostic line"
+import sys
+data = open(sys.argv[1], "rb").read()
+assert b"\x1b" not in data, "ESC byte reached stderr"
+assert b"\xe2\x80\xae" not in data, "bidi control reached stderr"
+PY
+
+# run --tui: read-only live panel on a terminal.  It must enter the alternate
+# screen, show the bus, quit cleanly on 'q' with exit 0 (not a signal-derived
+# status), remove its Unix socket and print the run summary.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+if ! python3 - "$BIN" "$ROOT/devices/topologies/lexium18me_3axis_csp.yaml" "$TMP" <<'PY'
+import os, pty, select, subprocess, sys, time
+binary, topology, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+master, slave = pty.openpty()
+env = dict(os.environ)
+env["XDG_RUNTIME_DIR"] = tmp
+sock = os.path.join(tmp, "tui.sock")
+proc = subprocess.Popen(
+    [binary, "run", "--tui", "--transport", "unix", "--socket", sock,
+     "--topology", topology],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+os.close(slave)
+buf = b""
+sent = False
+start = time.time()
+while time.time() - start < 10:
+    ready, _, _ = select.select([master], [], [], 0.1)
+    if ready:
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+    if not sent and b"live bus monitor" in buf and time.time() - start > 0.5:
+        os.write(master, b"q")
+        sent = True
+    if proc.poll() is not None:
+        break
+for _ in range(20):
+    ready, _, _ = select.select([master], [], [], 0.05)
+    if not ready:
+        break
+    try:
+        chunk = os.read(master, 65536)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+rc = proc.wait(timeout=5)
+text = buf.decode("utf-8", "replace")
+assert sent, "TUI panel never rendered the monitor header"
+assert rc == 0, "TUI quit returned " + str(rc) + ", expected 0"
+assert "\x1b[?1049h" in text, "TUI did not switch to the alternate screen"
+assert "read-only" in text, "TUI panel missing the read-only marker"
+assert "axis_x" in text, "TUI panel missing the first axis row"
+for field in ("SW=", "Err=", "Pos=", "Cmd=", "FErr=", "FErrPeak=", "SYNC0="):
+    assert field in text, "run summary after TUI quit missing " + field
+assert "[SimuCAT] RESULT: PASS" in text, "run summary after TUI quit missing PASS verdict"
+assert not os.path.exists(sock), "TUI shutdown left the Unix socket behind"
+PY
+then
+    fail "run --tui contract failed"
+fi
+# --tui without a terminal is a usage error, not a silent no-op.
+expect_status 2 "$BIN" run --tui --transport unix --socket "$TMP/notty.sock" \
+    --topology "$ROOT/devices/topologies/lexium18me_3axis_csp.yaml" </dev/null >/dev/null
+grep -q -- '--tui requires an interactive terminal' "$TMP/stderr" \
+    || fail "--tui without a TTY did not explain that an interactive terminal is required"
+fi
 
 echo "PASS: CLI contract, demo acceptance, atomic output, private IPC, and strict option checks"
