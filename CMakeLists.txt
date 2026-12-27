@@ -27,6 +27,47 @@ endif()
 
 include(GNUInstallDirs)
 
+# ---------------------------------------------------------------------------
+# Build identification returned by `simucat --version`.
+#
+# The *package* version stays PROJECT_VERSION (0.1.0): CPack, the installed
+# SimuCATConfigVersion.cmake and the exported simucat:: targets are derived
+# from it and must not carry build noise.  The *build* version additionally
+# records the git short sha and the configure time so a deployed binary can be
+# traced back to the commit it was built from.
+#
+#   git checkout -> 0.1.0+6aa8201 (built 2026-12-27T18:30:00Z)
+#   no git / not a repo / `git` missing -> 0.1.0+unknown (built ...)
+#
+# Container/CI runs frequently execute as root against a bind-mounted or
+# copied tree owned by another UID; plain `git rev-parse` then fails with
+# "detected dubious ownership" and silently yields `+unknown`.  rev-parse is
+# a read-only query, so it is invoked with `-c safe.directory=*` (scoped to
+# this one call; nothing is written to any git config) to still resolve the
+# sha in that case.
+#
+# The timestamp is the configure time (UTC), so re-run the configure step to
+# refresh it.  Reproducible builds can pin it through the standard
+# SOURCE_DATE_EPOCH environment variable, which string(TIMESTAMP) honours.
+# ---------------------------------------------------------------------------
+set(SIMUCAT_GIT_SHA "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -c safe.directory=* rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        RESULT_VARIABLE SIMUCAT_GIT_RESULT
+        OUTPUT_VARIABLE SIMUCAT_GIT_SHA_OUT
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    if(SIMUCAT_GIT_RESULT EQUAL 0 AND NOT SIMUCAT_GIT_SHA_OUT STREQUAL "")
+        set(SIMUCAT_GIT_SHA "${SIMUCAT_GIT_SHA_OUT}")
+    endif()
+endif()
+string(TIMESTAMP SIMUCAT_BUILD_TIMESTAMP "%Y-%m-%dT%H:%M:%SZ" UTC)
+set(SIMUCAT_VERSION "${PROJECT_VERSION}+${SIMUCAT_GIT_SHA} (built ${SIMUCAT_BUILD_TIMESTAMP})")
+message(STATUS "SimuCAT build version: ${SIMUCAT_VERSION}")
+
 option(SIMUCAT_BUILD_TESTS "Build SimuCAT unit and integration tests" ON)
 option(SIMUCAT_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(SIMUCAT_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer only" OFF)
