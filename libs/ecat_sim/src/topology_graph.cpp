@@ -551,7 +551,8 @@ void TopologyGraph::step_to(uint64_t now_ns) {
     }
 }
 
-void TopologyGraph::serve_transport(ITransport& transport, std::atomic<bool>& stop_flag, int poll_timeout_ms) {
+void TopologyGraph::serve_transport(ITransport& transport, std::atomic<bool>& stop_flag,
+                                    int poll_timeout_ms, const ServeTickHook& on_tick) {
     last_error_.clear();  // do not expose a stale failure from a previous run
     const uint64_t pcap_errors_baseline =
         pcap_write_errors_.load(std::memory_order_relaxed);
@@ -561,6 +562,11 @@ void TopologyGraph::serve_transport(ITransport& transport, std::atomic<bool>& st
     std::array<uint8_t, 65536U> rx_buf{};
     while (!stop_flag.load(std::memory_order_relaxed) && transport.is_open()) {
         step_now();
+        if (on_tick) {
+            on_tick();
+            // An observer may request a clean stop (for example the TUI's quit key).
+            if (stop_flag.load(std::memory_order_relaxed)) break;
+        }
         auto n = transport.recv_frame(rx_buf, poll_timeout_ms);
         if (!n.has_value()) {
             const std::string recv_error = transport.last_error();

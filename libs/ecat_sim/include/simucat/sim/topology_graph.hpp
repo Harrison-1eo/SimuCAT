@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -106,8 +107,15 @@ public:
     // Convenience: steps all slaves to current clock_->now_ns().
     void step_now() { step_to(clock_.now_ns()); }
 
+    // Optional per-iteration observer hook for serve_transport (read-only
+    // monitors/TUIs).  It runs on the serve thread right after each clock step
+    // and before the blocking receive; it must not mutate the graph.  Setting
+    // stop_flag from the hook ends the loop on the next iteration.
+    using ServeTickHook = std::function<void()>;
+
     // Runs blocking transport event loop until `stop_flag` becomes true.
-    void serve_transport(ITransport& transport, std::atomic<bool>& stop_flag, int poll_timeout_ms = 1);
+    void serve_transport(ITransport& transport, std::atomic<bool>& stop_flag, int poll_timeout_ms = 1,
+                         const ServeTickHook& on_tick = {});
 
     [[nodiscard]] uint64_t frames_processed() const noexcept {
         return frames_processed_.load(std::memory_order_relaxed);
