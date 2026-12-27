@@ -23,9 +23,68 @@ The reference target uses:
   Revision `0x00000001`
 
 Phase 2 features such as FoE/EoE/SoE, MDP, hot-connect, cable redundancy,
-arbitrary-device reflection, TUI/Web dashboards, FMU/ROS2 bridges, ENI
+arbitrary-device reflection, Web dashboards, FMU/ROS2 bridges, ENI
 generation, and multi-mode CiA 402 remain roadmap items and are not claimed
-here.
+here (Phase 1 ships a read-only terminal monitor, \`run --tui\`).
+
+## Quick start (5 minutes)
+
+From an ESI file to a passing 3-axis run.  Commands run from the repository
+root; the binary is `build/linux-release/apps/simucat_cli/simucat` after a CMake
+build.
+
+**Toolchain constraint.**  The CMake presets need C++20 `<span>` and
+floating-point `std::from_chars`.  A stock Ubuntu 20.04 host ships GCC 9.4 with
+libstdc++ 9 and **fails at configure time** - a toolchain limit, not a preset
+defect.  Install GCC 11+/Clang 14+, or use the supported container (Ubuntu
+24.04, GCC 13, SOEM and tshark preinstalled):
+
+```bash
+docker build -f docker/Dockerfile.dev -t simucat-dev .
+docker run --rm --cap-add=NET_ADMIN -it -v "$(pwd)":/workspace simucat-dev
+# inside the container, in /workspace:
+cmake --preset linux-release && cmake --build --preset linux-release -j4
+```
+
+On a stock Ubuntu 20.04 host, run steps 1-4 **in that same container shell**
+(`cd /workspace`; prefix `simucat` with `build/linux-release/apps/simucat_cli/`).
+The container-built binary links glibc 2.38 and does not start on the 20.04
+host (`GLIBC_2.38 not found`).
+
+| Step | Command | What you should see |
+| --- | --- | --- |
+| 1. Check the ESI | `simucat inspect-esi --esi devices/esi/lexium18me_reference.xml` | `Vendor: 0x00000bc6 (Schneider Electric)`, `Device: LXM18ME_EtherCAT (LXM18ME_EtherCAT)`, `ProductCode=0x96041 Revision=0x1 Physics=YY Profile=402`, the counts `SMs=4 ... RxPDOs=6 TxPDOs=5 ... Objects=40`, and `Phase1Capable=yes`.  `--require-phase1` makes an unsupported device exit 1 (script-friendly). |
+| 2. Compile the SII | `simucat sii-compile --esi devices/esi/lexium18me_reference.xml --out lxm18me.bin --alias 101` | `Compiled SII image -> lxm18me.bin (<N> bytes)`, `CRC-8: 0x<nn> (OK)`, then a `Device: LXM18ME_EtherCAT` line with the `Strings=`, `SMs=4`, `RxPDOs=6` and `TxPDOs=5` counts.  An existing `--out` file is never overwritten without `--force`. |
+| 3. Run the 3-axis demo | `simucat demo-lexium3 --topology devices/topologies/lexium18me_3axis_csp.yaml --cycles 60 --pcap lexium3.pcap` | `[SimuCAT] Discovered 3 slaves on virtual bus (Lexium 18ME 3-Axis CSP + DC SYNC0)`, three `Slave <n> (0x100<n>): Vendor=... Product=... Serial=...` lines, then `[SimuCAT] Completed 60 DC SYNC0 cycles (1 ms):` and the per-axis result summary below. |
+| 4. Read the result | the last lines of step 3 | One summary line per axis plus a PASS/FAIL verdict block - see below. |
+
+### Reading the demo result
+
+The demo ends with a per-axis summary carrying `SW`, `Err`, `Pos`, `Cmd`,
+`FErr`, `FErrPeak`, `SYNC0` and a working-counter (`WKC`) line, followed by
+per-assertion `PASS`/`FAIL` lines and the overall verdict.  The token names are
+the stable part; exact spelling of surrounding text, spacing and column layout
+are not.
+
+A `PASS` means all three axes reached OperationEnabled without error, released
+their brakes, counted their SYNC0 pulses, reported consistent telemetry, moved,
+and tracked the commanded trajectory inside the fixed 65,536-count tolerance
+(positions and following errors are reported in drive counts).  That tolerance
+is independent of the YAML `following_error_window`, so relaxing that setting
+cannot turn a non-tracking run into a pass.
+
+**These are simulation values.**  The CiA 402 servo is a kinematic model with an
+acceleration-based torque proxy: there is no motor inertia and no motor or
+power-stage physics.  `FErr`, `FErrPeak`, overshoot and gain behaviour describe
+the simulated control loop and are **not** measurements of a real Lexium 18ME
+drive.
+
+`simucat run` serves the same three-axis bus to an external master over
+`--transport udp|unix|tap|veth`; see Build and run for the network-exposure
+rules.  Exit codes for every command: **0** success, **1** runtime/data/output
+failure (including a FAILing demo, an SII CRC mismatch, or `--require-phase1` on
+an unsupported ESI), **2** command-line usage error; `run` and `demo` also
+return 128+signal when interrupted.
 
 ## Implemented Phase 1 capabilities
 
@@ -124,7 +183,9 @@ here.
     and rejected.
 - **`apps/simucat_cli`** — `demo-lexium3`, `run`, `sii-compile`, `inspect-esi`,
   `--version` and per-command `--help`, plus explicit `--peer-ip/--peer-port`,
-  `--pcap-max-bytes`, `--require-phase1` and safe signal cleanup.  Unknown/
+  `--pcap-max-bytes`, `--require-phase1`, the read-only `run --tui` monitor, a
+  per-axis result summary (demo and run), unified `[SimuCAT][DIAG]` error lines
+  and safe signal cleanup.  Unknown/
   inapplicable/double options and missing values fail (exit code 2).
   `demo-lexium3` uses fixed acceptance tolerances independent of user-editable
   following-error windows and requires complete motion, healthy status,
@@ -239,6 +300,8 @@ simucat demo-lexium3 --topology devices/topologies/lexium18me_3axis_csp.yaml \
 simucat run --topology devices/topologies/lexium18me_3axis_csp.yaml \
     --transport udp --bind 127.0.0.1 --port 34980 \
     --peer-ip 127.0.0.1 --peer-port 34981 --pcap run.pcap
+simucat run --topology devices/topologies/lexium18me_3axis_csp.yaml \
+    --transport unix --tui            # read-only live monitor; q quits with exit 0
 ```
 
 `--cycles` is the number of motion cycles after the enable/brake lead-in
@@ -265,6 +328,43 @@ SIGHUP and SIGQUIT by cleaning up and returning the shell convention
 **128+signal** (130/143/129/131); other fatal signals follow the OS default.
 `SIMUCAT_TOPOLOGY` overrides the default topology path; after installation the
 default is also resolved from `share/simucat`.
+
+### Live monitor (`run --tui`) and result summary
+
+`simucat run --tui` draws a read-only terminal panel while the bus is served:
+the bus chain with each slave's AL state (INIT/PREOP/SAFEOP/OP), a row per
+axis with `SW`, `Err`, `Pos`, `Vel`, `FErr`, brake state, `SYNC0` and the DC
+delay, and an event log of AL transitions, AL status-code changes, 603Fh
+errors and brake changes.  It is strictly read-only: the panel samples through
+const accessors and never writes bus state.  `q` stops the service cleanly
+with exit code **0** (signal-delivered interrupts keep the documented
+128+signal status), and warnings emitted while the panel owned the screen are
+replayed afterwards.  `--tui` needs an interactive terminal (stdout is a
+TTY); without one it is a usage error (exit 2).
+
+Both `demo-lexium3` and `run` end with a result summary.  Per axis it carries
+`SW`, `Err`, `Pos`, `Cmd`, `FErr`, `FErrPeak` (peak |following error|
+sampled over the run), `SYNC0` and the DC delay; a `WKC=` line reports the
+working-counter totals; the demo prints per-assertion `PASS`/`FAIL` lines and
+an overall `RESULT: PASS|FAIL` verdict.  In `run`, `FErrPeak` is sampled
+every 100 ms while the service is up and `Cmd` is the 607Ah target position
+last written by the master.
+
+### Diagnostics
+
+Every runtime failure (exit code 1) is one machine-greppable line on stderr
+with the same five fields:
+
+```
+[SimuCAT][DIAG] code=<code> slave=<n|-> name=<name|-> object=<0xIIII[:S]|->
+                abort=<0xCCCCCCCC|-> expected='<...>' actual='<...>' detail='<...>'
+```
+
+`slave`, `object` and `abort` are `-` when the failure has no slave, object or
+SDO abort code; SDO failures fill all three (`object=0x6060:0
+abort=0x06090030`).  Every interpolated value passes through the same
+terminal-safe filter as the rest of the CLI output, so untrusted topology/ESI
+text cannot inject terminal control sequences.
 
 ### Network exposure
 
