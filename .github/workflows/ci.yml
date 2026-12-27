@@ -70,7 +70,9 @@ jobs:
           (cd "$RUN_DIR" && env -u SIMUCAT_TOPOLOGY "$BIN" demo-lexium3 --cycles 50)
 
   macos-unit:
-    runs-on: macos-14
+    # macos-14 has been retired from GitHub-hosted runners; macos-15 is the
+    # current standard (arm64) label.  x64 would be macos-15-intel.
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
