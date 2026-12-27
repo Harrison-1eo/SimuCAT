@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <fcntl.h>
@@ -31,6 +32,8 @@
 #define O_DIRECTORY 0
 #endif
 
+#include "cli_util.hpp"
+#include "tui.hpp"
 #include "simucat/esi/esi_model.hpp"
 #include "simucat/proto/endian.hpp"
 #include "simucat/proto/pcap_recorder.hpp"
@@ -43,6 +46,10 @@
 #include "simucat/sim/transport.hpp"
 
 using namespace simucat;
+using simucat_cli::DiagFields;
+using simucat_cli::emit_diag;
+using simucat_cli::errno_detail;
+using simucat_cli::safe_for_terminal;
 
 #ifndef SIMUCAT_VERSION
 #define SIMUCAT_VERSION "0.1.0"
@@ -96,83 +103,48 @@ struct PcapAbortGuard {
     }
 };
 
-// Terminal-safe text preserving valid UTF-8.  Escape C0, DEL, C1 controls
-// (U+0080..U+009F, including the 8-bit CSI U+009B), and malformed UTF-8.
-std::string safe_for_terminal(const std::string& value) {
-    std::string out;
-    out.reserve(value.size());
-    std::size_t i = 0U;
-    while (i < value.size()) {
-        const unsigned char first = static_cast<unsigned char>(value[i]);
-        if (first < 0x80U) {
-            if (first < 0x20U || first == 0x7FU) {
-                out.push_back('?');
-            } else {
-                out.push_back(static_cast<char>(first));
-            }
-            ++i;
-            continue;
-        }
-        std::size_t length = 0U;
-        uint32_t codepoint = 0U;
-        if ((first & 0xE0U) == 0xC0U) {
-            length = 2U;
-            codepoint = first & 0x1FU;
-        } else if ((first & 0xF0U) == 0xE0U) {
-            length = 3U;
-            codepoint = first & 0x0FU;
-        } else if ((first & 0xF8U) == 0xF0U) {
-            length = 4U;
-            codepoint = first & 0x07U;
-        } else {
-            out.push_back('?');
-            ++i;
-            continue;
-        }
-        if (i + length > value.size()) {
-            out.push_back('?');
-            ++i;
-            continue;
-        }
-        bool valid = true;
-        for (std::size_t k = 1U; k < length; ++k) {
-            const unsigned char continuation = static_cast<unsigned char>(value[i + k]);
-            if ((continuation & 0xC0U) != 0x80U) {
-                valid = false;
-                break;
-            }
-            codepoint = (codepoint << 6U) | (continuation & 0x3FU);
-        }
-        if (!valid ||
-            (length == 2U && codepoint < 0x80U) ||
-            (length == 3U && (codepoint < 0x800U ||
-                              (codepoint >= 0xD800U && codepoint <= 0xDFFFU))) ||
-            (length == 4U && (codepoint < 0x10000U || codepoint > 0x10FFFFU))) {
-            out.push_back('?');
-            ++i;
-            continue;
-        }
-        // Bidi/direction controls can visually reorder trusted-looking labels
-        // in a terminal even though they are not C0/C1 bytes.
-        const bool bidi_control =
-            codepoint == 0x061CU || codepoint == 0x200EU || codepoint == 0x200FU ||
-            (codepoint >= 0x202AU && codepoint <= 0x202EU) ||
-            (codepoint >= 0x2066U && codepoint <= 0x2069U);
-        if ((codepoint >= 0x80U && codepoint <= 0x9FU) || codepoint == 0x7FU ||
-            bidi_control) {
-            out.push_back('?');
-        } else {
-            out.append(value, i, length);
-        }
-        i += length;
+const char* al_state_text(sim::AlState state) {
+    switch (state) {
+        case sim::AlState::Init: return "INIT";
+        case sim::AlState::PreOp: return "PREOP";
+        case sim::AlState::Boot: return "BOOT";
+        case sim::AlState::SafeOp: return "SAFEOP";
+        case sim::AlState::Op: return "OP";
     }
-    return out;
+    return "UNKNOWN";
 }
 
-std::string errno_detail(int error_number) {
-    if (error_number == 0) return {};
-    return " [errno " + std::to_string(error_number) + ": " +
-           safe_for_terminal(std::strerror(error_number)) + "]";
+std::string hex_u16(uint16_t value) {
+    std::ostringstream out;
+    out << "0x" << std::hex << std::setw(4) << std::setfill('0') << value;
+    return out.str();
+}
+
+// Diagnostic field builders: expected/actual only, with a slave, or with a
+// full SDO context (slave + object:sub + abort code).
+DiagFields diag_ea(std::string expected, std::string actual) {
+    DiagFields fields{};
+    fields.expected = std::move(expected);
+    fields.actual = std::move(actual);
+    return fields;
+}
+
+DiagFields diag_slave(std::optional<std::size_t> slave, std::string name, std::string expected,
+                      std::string actual) {
+    DiagFields fields = diag_ea(std::move(expected), std::move(actual));
+    fields.slave = slave;
+    fields.slave_name = std::move(name);
+    return fields;
+}
+
+DiagFields diag_sdo(std::optional<std::size_t> slave, std::string name, uint16_t index,
+                    std::optional<uint8_t> sub, uint32_t abort_code, std::string expected,
+                    std::string actual) {
+    DiagFields fields = diag_slave(slave, std::move(name), std::move(expected), std::move(actual));
+    fields.object_index = index;
+    fields.object_sub = sub;
+    if (abort_code != 0U) fields.abort_code = abort_code;
+    return fields;
 }
 
 std::filesystem::path parent_directory(const std::filesystem::path& path) {
@@ -479,7 +451,8 @@ void print_command_usage(const std::string& command) {
                   << "         /run/user/<uid>/simucat.sock, or a private per-user fallback)\n"
                   << "  tap|veth: [--interface <ifname>]\n"
                   << "  pcap: [--pcap <file>] [--pcap-max-bytes <N>|0] (default 256 MiB; 0=unlimited;\n"
-                  << "        reaching the quota stops capture without stopping the service)\n";
+                  << "        reaching the quota stops capture without stopping the service)\n"
+                  << "  --tui: read-only live monitor on a terminal; q quits cleanly (exit 0)\n";
     }
 }
 
@@ -492,7 +465,7 @@ void print_usage() {
         << "  simucat run --topology <yaml> [--transport udp|unix|tap|veth]\n"
         << "              [--bind <ipv4>] [--port <port>] [--peer-ip <ipv4> --peer-port <port>]\n"
         << "              [--allow-unauthenticated] [--socket <path>] [--interface <ifname>]\n"
-        << "              [--pcap <file.pcap>] [--force] [--pcap-max-bytes <N>|0]\n"
+        << "              [--pcap <file.pcap>] [--force] [--pcap-max-bytes <N>|0] [--tui]\n"
         << "  simucat sii-compile --esi <file.xml> --out <file.bin> [--alias <N>] [--device <name>] [--force]\n"
         << "  simucat inspect-esi --esi <file.xml> [--require-phase1]\n"
         << "  simucat --version\n"
@@ -502,8 +475,8 @@ void print_usage() {
 int cmd_inspect_esi(const std::string& esi_path, bool require_phase1) {
     auto res = simucat::esi::parse_esi_file(esi_path);
     if (!res.ok) {
-        std::cerr << "Error: " << safe_for_terminal(res.error) << "\n";
-        return 1;
+        return emit_diag("esi_parse", diag_ea("a parseable ETG.2000 ESI file", res.error),
+                         safe_for_terminal(esi_path));
     }
     std::cout << "Vendor: 0x" << std::hex << std::setw(8) << std::setfill('0') << res.file.vendor.id
               << std::dec << " (" << safe_for_terminal(res.file.vendor.name) << ")\n";
@@ -525,8 +498,10 @@ int cmd_inspect_esi(const std::string& esi_path, bool require_phase1) {
         if (!capability.empty()) {
             std::cout << "  Phase1Reason=" << safe_for_terminal(capability) << "\n";
             if (require_phase1) {
-                std::cerr << "Error: device is not Phase 1 capable: "
-                          << safe_for_terminal(capability) << "\n";
+                (void)emit_diag("esi_capability",
+                                diag_ea("a Phase 1 capable device",
+                                        "device is not Phase 1 capable: " + capability),
+                                safe_for_terminal(d.name));
             }
         }
     }
@@ -537,55 +512,61 @@ int cmd_inspect_esi(const std::string& esi_path, bool require_phase1) {
 int cmd_sii_compile(const std::string& esi_path, const std::string& out_path, uint16_t alias,
                     const std::string& device_name, bool force_output) {
     if (same_existing_file(esi_path, out_path)) {
-        std::cerr << "--out must not resolve to the input ESI file\n";
-        return 1;
+        return emit_diag("sii_out_conflict",
+                         diag_ea("--out is a separate output path",
+                                 "--out resolves to the input ESI file"),
+                         safe_for_terminal(out_path));
     }
     auto res = simucat::esi::parse_esi_file(esi_path);
     if (!res.ok || res.file.devices.empty()) {
-        std::cerr << "Error parsing ESI: " << safe_for_terminal(res.error) << "\n";
-        return 1;
+        return emit_diag("esi_parse",
+                         diag_ea("a valid ESI file with at least one device",
+                                 res.error.empty() ? "ESI contains no device" : res.error),
+                         safe_for_terminal(esi_path));
     }
     const simucat::esi::EsiDevice* selected = nullptr;
     if (!device_name.empty()) {
         selected = res.file.find_device_by_name(device_name);
         if (!selected) {
-            std::cerr << "Error: ESI device '" << safe_for_terminal(device_name) << "' was not found\n";
-            return 1;
+            return emit_diag("esi_device_missing",
+                             diag_ea("a device named '" + device_name + "'", "not found"),
+                             safe_for_terminal(esi_path));
         }
     } else if (res.file.devices.size() == 1U) {
         selected = &res.file.devices.front();
     } else {
-        std::cerr << "Error: ESI contains " << res.file.devices.size()
-                  << " devices; select one with --device <name>\n";
-        return 1;
+        return emit_diag("esi_device_ambiguous",
+                         diag_ea("exactly one device or --device <name>",
+                                 std::to_string(res.file.devices.size()) + " devices in the ESI"),
+                         safe_for_terminal(esi_path));
     }
     if (const std::string capability = simucat::esi::phase1_device_error(*selected);
         !capability.empty()) {
-        std::cerr << "Error: ESI device is not Phase 1 capable: "
-                  << safe_for_terminal(capability) << "\n";
-        return 1;
+        return emit_diag("esi_capability",
+                         diag_ea("a Phase 1 capable device",
+                                 "ESI device is not Phase 1 capable: " + capability),
+                         safe_for_terminal(selected->name));
     }
     simucat::sii::SiiCompileOptions opts;
     opts.station_alias = alias;
     auto compiled = simucat::sii::SiiCompiler::compile_checked(*selected, opts);
     if (!compiled.ok) {
-        std::cerr << "Error compiling SII: " << safe_for_terminal(compiled.error) << "\n";
-        return 1;
+        return emit_diag("sii_compile", diag_ea("SII image compiled", compiled.error),
+                         safe_for_terminal(esi_path));
     }
     const auto& bin = compiled.image;
     auto summary = simucat::sii::SiiCompiler::parse(bin);
     if (!summary.valid) {
-        std::cerr << "Error: generated SII failed validation: "
-                  << safe_for_terminal(summary.error) << "\n";
-        return 1;
+        return emit_diag("sii_validation",
+                         diag_ea("generated SII passes validation", summary.error),
+                         safe_for_terminal(esi_path));
     }
 
     std::string write_error;
     std::string write_warning;
     if (!write_binary_atomic(out_path, bin, force_output, write_error, write_warning)) {
-        std::cerr << "Error writing output file: " << safe_for_terminal(out_path)
-                  << ": " << safe_for_terminal(write_error) << "\n";
-        return 1;
+        return emit_diag("sii_write", diag_ea("output written atomically", write_error),
+                         safe_for_terminal(out_path));
     }
     if (!write_warning.empty()) {
         std::cerr << "[SimuCAT] Warning: " << safe_for_terminal(write_warning) << "\n";
@@ -607,18 +588,20 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
     using namespace simucat;
     reset_signal_state();
     if (!install_signal_handlers()) {
-        std::cerr << "Failed to install signal handlers: " << std::strerror(errno) << "\n";
-        return 1;
+        return emit_diag("signal_setup",
+                         diag_ea("signal handlers installed", std::strerror(errno)), "");
     }
 
     auto loaded = sim::TopologyLoader::parse_file(topo_path);
     if (!loaded.ok) {
-        std::cerr << "Failed to parse topology: " << safe_for_terminal(loaded.error) << "\n";
-        return 1;
+        return emit_diag("topology_parse", diag_ea("a valid topology YAML", loaded.error),
+                         safe_for_terminal(topo_path));
     }
     if (pcap_collides_with_topology_inputs(topo_path, loaded.config, pcap_path)) {
-        std::cerr << "--pcap must not resolve to the topology or any referenced ESI input\n";
-        return 1;
+        return emit_diag("pcap_input_conflict",
+                         diag_ea("--pcap is a separate output path",
+                                 "--pcap resolves to the topology or a referenced ESI"),
+                         safe_for_terminal(pcap_path));
     }
 
     // A deterministic virtual clock still needs a Unix-epoch starting point so
@@ -633,16 +616,17 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
 
     std::string err;
     if (!sim::TopologyLoader::build_bus(loaded.config, bus, err)) {
-        std::cerr << "Failed to build bus: " << safe_for_terminal(err) << "\n";
-        return 1;
+        return emit_diag("topology_build", diag_ea("a bus built from the topology", err),
+                         safe_for_terminal(topo_path));
     }
 
     // Open output only after topology/ESI validation and bus construction.
     if (!pcap_path.empty() &&
         !recorder.open_atomic(pcap_path, false, force_pcap, pcap_max_bytes)) {
-        std::cerr << "Failed to open pcap file: " << safe_for_terminal(pcap_path)
-                  << " (" << safe_for_terminal(recorder.last_error()) << ")\n";
-        return 1;
+        return emit_diag("pcap_open",
+                         diag_ea("pcap file opened for exclusive/forced output",
+                                 recorder.last_error()),
+                         safe_for_terminal(pcap_path));
     }
     if (recorder.is_open()) bus.set_pcap_recorder(&recorder);
     PcapAbortGuard pcap_guard{recorder.is_open() ? &recorder : nullptr};
@@ -653,12 +637,14 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
     // 1. Scan & address assignment
     const uint16_t count = master.scan_bus();
     if (count != 3U) {
-        std::cerr << "Expected 3 slaves, found " << count << "\n";
-        return 1;
+        return emit_diag("slave_count",
+                         diag_ea("3 slaves", std::to_string(count) + " slave(s)"), "");
     }
     if (!master.assign_station_addresses(count, 0x1001U)) {
-        std::cerr << "Address assignment failed\n";
-        return 1;
+        return emit_diag("address_assignment",
+                         diag_ea("station addresses 0x1001.. assigned",
+                                 "address assignment was rejected"),
+                         "");
     }
 
     const std::vector<uint16_t> addrs = {0x1001U, 0x1002U, 0x1003U};
@@ -669,16 +655,20 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
     for (std::size_t i = 0; i < addrs.size(); ++i) {
         auto id = master.read_sii_identity(addrs[i]);
         if (!id) {
-            std::cerr << "Failed SII read on slave " << i << "\n";
-            return 1;
+            return emit_diag("sii_read",
+                             diag_slave(i, loaded.config.slaves[i].name,
+                                        "SII identity readable", "SII read failed"),
+                             "");
         }
         std::cout << "  Slave " << i << " (0x" << std::hex << addrs[i]
                   << "): Vendor=0x" << id->vendor_id
                   << " Product=0x" << id->product_code
                   << " Serial=" << std::dec << id->serial_no << "\n";
         if (!master.request_al_state(addrs[i], sim::AlState::PreOp)) {
-            std::cerr << "Failed INIT -> PREOP on slave " << i << "\n";
-            return 1;
+            return emit_diag("al_transition",
+                             diag_slave(i, loaded.config.slaves[i].name, "AL PREOP",
+                                        "INIT -> PREOP transition rejected"),
+                             "");
         }
     }
 
@@ -692,24 +682,46 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
     std::vector<uint8_t> image(kTxBase + kTxBytesPerAxis * 3U, 0U);
 
     for (std::size_t i = 0; i < addrs.size(); ++i) {
+        const std::string& slave_name = loaded.config.slaves[i].name;
         auto dev_name = master.sdo_upload(addrs[i], 0x1008U, 0U);
         if (!dev_name.ok) {
-            std::cerr << "CoE SDO upload 0x1008 failed on slave " << i << "\n";
-            return 1;
+            return emit_diag("sdo_upload",
+                             diag_sdo(i, slave_name, 0x1008U, 0U, dev_name.abort_code,
+                                      "upload 0x1008:00 accepted",
+                                      dev_name.abort_code != 0U ? "SDO abort"
+                                                                : "no SDO reply"),
+                             "");
         }
         auto rx_assign = master.sdo_upload(addrs[i], 0x1C12U, 1U);
         auto tx_assign = master.sdo_upload(addrs[i], 0x1C13U, 1U);
         if (!rx_assign.ok || rx_assign.data.size() != 2U || !tx_assign.ok || tx_assign.data.size() != 2U ||
             proto::read_u16_le(rx_assign.data.data()) != 0x1701U ||
             proto::read_u16_le(tx_assign.data.data()) != 0x1B01U) {
-            std::cerr << "Unexpected factory PDO assignment on slave " << i << "\n";
-            return 1;
+            const auto described = [](const sim::SdoResult& r) {
+                if (!r.ok) return std::string("abort");
+                if (r.data.size() != 2U) return "size=" + std::to_string(r.data.size());
+                return hex_u16(proto::read_u16_le(r.data.data()));
+            };
+            const uint32_t abort_code = !rx_assign.ok ? rx_assign.abort_code
+                                                      : (!tx_assign.ok ? tx_assign.abort_code : 0U);
+            const uint16_t object = !rx_assign.ok ? 0x1C12U : 0x1C13U;
+            return emit_diag("pdo_assignment",
+                             diag_sdo(i, slave_name, object, 1U, abort_code,
+                                      "RxPDO 0x1701 / TxPDO 0x1B01 assigned",
+                                      "RxPDO " + described(rx_assign) + " / TxPDO " +
+                                          described(tx_assign)),
+                             "");
         }
         // The factory RxPDO has no mode field; select CSP through SDO.
         const std::array<uint8_t, 1> csp_mode = {8U};
-        if (!master.sdo_download(addrs[i], 0x6060U, 0U, csp_mode).ok) {
-            std::cerr << "Setting CSP mode failed on slave " << i << "\n";
-            return 1;
+        const auto mode_download = master.sdo_download(addrs[i], 0x6060U, 0U, csp_mode);
+        if (!mode_download.ok) {
+            return emit_diag("sdo_download",
+                             diag_sdo(i, slave_name, 0x6060U, 0U, mode_download.abort_code,
+                                      "mode of operation 8 (CSP) accepted",
+                                      mode_download.abort_code != 0U ? "SDO abort"
+                                                                     : "no SDO reply"),
+                             "");
         }
 
         sim::FmmuEntry f_out{};
@@ -733,26 +745,35 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
         f_in.activate = 0x01U;
 
         if (!master.configure_fmmu(addrs[i], 0U, f_out) || !master.configure_fmmu(addrs[i], 1U, f_in)) {
-            std::cerr << "FMMU config failed on slave " << i << "\n";
-            return 1;
+            return emit_diag("fmmu_config",
+                             diag_slave(i, slave_name, "FMMU 0 (write) and FMMU 1 (read) configured",
+                                        "FMMU configuration rejected"),
+                             "");
         }
     }
 
     // 4. Configure DC SYNC0 (1 ms) & transition PREOP -> SAFEOP -> OP
     const uint32_t cycle_ns = loaded.config.cycle_time_us * 1000U;
     if (!master.configure_dc_chain(addrs, cycle_ns, 2'000'000ULL)) {
-        std::cerr << "DC chain configuration failed\n";
-        return 1;
+        return emit_diag("dc_config",
+                         diag_ea("DC SYNC0 chain configured at " + std::to_string(cycle_ns) + " ns",
+                                 "DC chain configuration rejected"),
+                         "");
     }
 
-    for (uint16_t a : addrs) {
+    for (std::size_t i = 0; i < addrs.size(); ++i) {
+        const uint16_t a = addrs[i];
         if (!master.request_al_state(a, sim::AlState::SafeOp)) {
-            std::cerr << "PREOP -> SAFEOP failed on 0x" << std::hex << a << std::dec << "\n";
-            return 1;
+            return emit_diag("al_transition",
+                             diag_slave(i, loaded.config.slaves[i].name, "AL SAFEOP",
+                                        "PREOP -> SAFEOP transition rejected"),
+                             "station=0x" + hex_u16(a));
         }
         if (!master.request_al_state(a, sim::AlState::Op)) {
-            std::cerr << "SAFEOP -> OP failed on 0x" << std::hex << a << std::dec << "\n";
-            return 1;
+            return emit_diag("al_transition",
+                             diag_slave(i, loaded.config.slaves[i].name, "AL OP",
+                                        "SAFEOP -> OP transition rejected"),
+                             "station=0x" + hex_u16(a));
         }
     }
 
@@ -789,6 +810,8 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
         std::max<uint64_t>(60ULL, (60'000'000ULL + cycle_ns - 1ULL) / cycle_ns);
     const int total_cycles = motion_cycles + static_cast<int>(lead_cycles);
     std::array<int32_t, 3> cmd_pos = {0, 0, 0};
+    std::array<int64_t, 3> ferr_peak_abs = {0, 0, 0};
+    uint64_t wkc_ok_cycles = 0U;
     // The trajectory is a fixed velocity profile, not a fixed number of counts
     // per loop.  Accumulate velocity*time so legal 125 us and 250 us cycle
     // settings produce the same physical speed as 1 ms.  Short total motion
@@ -845,8 +868,19 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
 
         auto wkcs = master.cyclic_dc_lrw(addrs[0], kRxBase, image);
         if (!wkcs || wkcs->first != 3U || wkcs->second != 9U) {
-            std::cerr << "Cyclic WKC mismatch at cycle " << cyc << "\n";
-            return 1;
+            DiagFields fields{};
+            fields.expected = "WKC 3/9 on the cyclic process-data exchange";
+            fields.actual = wkcs ? ("WKC " + std::to_string(wkcs->first) + "/" +
+                                    std::to_string(wkcs->second))
+                                 : std::string("no reply");
+            return emit_diag("wkc_mismatch", fields, "cycle " + std::to_string(cyc));
+        }
+        ++wkc_ok_cycles;
+        for (std::size_t a = 0; a < 3U; ++a) {
+            const int32_t ferr = get_axis_ferr(a);
+            const int64_t abs_ferr =
+                ferr < 0 ? -static_cast<int64_t>(ferr) : static_cast<int64_t>(ferr);
+            if (abs_ferr > ferr_peak_abs[a]) ferr_peak_abs[a] = abs_ferr;
         }
         clock.advance_ns(cycle_ns);
         bus.step_now();
@@ -864,13 +898,34 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
     // Read final feedback frame
     auto final_wkc = master.cyclic_dc_lrw(addrs[0], kRxBase, image);
     if (!final_wkc || final_wkc->first != 3U || final_wkc->second != 9U) {
-        std::cerr << "Final process-data read failed\n";
-        return 1;
+        DiagFields fields{};
+        fields.expected = "WKC 3/9 on the final process-data read";
+        fields.actual = final_wkc ? ("WKC " + std::to_string(final_wkc->first) + "/" +
+                                     std::to_string(final_wkc->second))
+                                  : std::string("no reply");
+        return emit_diag("wkc_mismatch", fields, "final feedback frame");
     }
 
     std::cout << "[SimuCAT] Completed " << total_cycles << " DC SYNC0 cycles ("
               << (static_cast<double>(cycle_ns) / 1.0e6) << " ms):\n";
+
     bool ok = true;
+    std::size_t total_checks = 0U;
+    std::size_t passed_checks = 0U;
+    std::vector<std::string> failed_checks;
+    auto record_check = [&](const std::string& label, const char* check, bool passed,
+                            const std::string& detail) {
+        ++total_checks;
+        if (passed) {
+            ++passed_checks;
+        } else {
+            failed_checks.push_back(label + " " + check);
+            ok = false;
+        }
+        std::cout << "  " << (passed ? "PASS" : "FAIL") << "  " << label << " " << check
+                  << " (" << detail << ")\n";
+    };
+
     for (std::size_t a = 0; a < 3U; ++a) {
         const uint16_t sw = get_axis_sw(a);
         const uint16_t err_code = get_axis_error(a);
@@ -878,44 +933,94 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
         const int32_t ferr = get_axis_ferr(a);
         const int64_t delta = static_cast<int64_t>(pos) - static_cast<int64_t>(cmd_pos[a]);
         const int64_t abs_ferr = ferr < 0 ? -static_cast<int64_t>(ferr) : static_cast<int64_t>(ferr);
+        const int64_t peak = ferr_peak_abs[a];
         const auto* servo = dynamic_cast<const sim::Cia402ServoDevice*>(bus.slave(a).behavior.get());
         const bool brake_released = servo != nullptr && servo->brake_released();
-        const bool sync_ok = bus.slave(a).esc.dc_state().sync0_count >= static_cast<uint64_t>(total_cycles);
+        const uint64_t sync0_count = bus.slave(a).esc.dc_state().sync0_count;
+        const bool sync_ok = sync0_count >= static_cast<uint64_t>(total_cycles);
         const bool telemetry_consistent =
             servo != nullptr && servo->actual_position() == pos && servo->following_error() == ferr;
         const int64_t moved = static_cast<int64_t>(pos) -
                               static_cast<int64_t>(loaded.config.slaves[a].servo_cfg.initial_position);
-        const bool healthy = ((sw & 0x006FU) == 0x0027U) &&
-                             ((sw & 0x1400U) == 0x1400U) &&
-                             err_code == 0U && brake_released && sync_ok &&
-                             telemetry_consistent && moved != 0 &&
-                             delta >= -kDemoTrackingToleranceCounts &&
-                             delta <= kDemoTrackingToleranceCounts &&
-                             abs_ferr <= kDemoTrackingToleranceCounts;
-        ok = ok && healthy;
+        const bool statusword_ok = ((sw & 0x006FU) == 0x0027U) && ((sw & 0x1400U) == 0x1400U);
+        const std::string label = "axis=" + std::to_string(a) + " name=" +
+                                  safe_for_terminal(bus.slave(a).name);
+
         std::cout << "  Axis " << a << " (" << safe_for_terminal(bus.slave(a).name) << ")"
                   << " SW=0x" << std::hex << std::setw(4) << std::setfill('0') << sw << std::dec
                   << " Err=0x" << std::hex << std::setw(4) << std::setfill('0') << err_code << std::dec
-                  << " Pos=" << pos << " counts (Cmd=" << cmd_pos[a] << ", FErr=" << ferr << ")"
-                  << " SYNC0=" << bus.slave(a).esc.dc_state().sync0_count
+                  << " Pos=" << pos << " counts (Cmd=" << cmd_pos[a] << ", FErr=" << ferr
+                  << ", FErrPeak=" << peak << ")"
+                  << " SYNC0=" << sync0_count
                   << " DC_Delay=" << bus.slave(a).esc.dc_state().system_time_delay_ns << "ns\n";
+
+        record_check(label, "statusword", statusword_ok,
+                     "SW=" + hex_u16(sw) + " OperationEnabled bits");
+        record_check(label, "error_code", err_code == 0U, "Err=" + hex_u16(err_code));
+        record_check(label, "brake", brake_released, brake_released ? "released" : "engaged");
+        record_check(label, "sync0", sync_ok,
+                     "SYNC0=" + std::to_string(sync0_count) + " expected>=" +
+                         std::to_string(total_cycles));
+        record_check(label, "telemetry", telemetry_consistent,
+                     "servo telemetry matches the process image");
+        record_check(label, "moved", moved != 0, "moved=" + std::to_string(moved) + " counts");
+        record_check(label, "tracking",
+                     delta >= -kDemoTrackingToleranceCounts &&
+                         delta <= kDemoTrackingToleranceCounts,
+                     "delta=" + std::to_string(delta) + " tolerance=" +
+                         std::to_string(kDemoTrackingToleranceCounts));
+        record_check(label, "following_error", abs_ferr <= kDemoTrackingToleranceCounts,
+                     "FErr=" + std::to_string(ferr) + " tolerance=" +
+                         std::to_string(kDemoTrackingToleranceCounts));
+        // Peak following error is observed over the whole trajectory, so it is
+        // gated by the configured 6065h window (exceeding it would trip a
+        // following-error fault), not by the final-state tracking tolerance.
+        const uint32_t ferr_window = loaded.config.slaves[a].servo_cfg.following_error_window;
+        record_check(label, "following_error_peak", peak <= static_cast<int64_t>(ferr_window),
+                     "FErrPeak=" + std::to_string(peak) + " window=" +
+                         std::to_string(ferr_window));
     }
+    const bool wkc_ok = wkc_ok_cycles == static_cast<uint64_t>(total_cycles);
+    std::cout << "[SimuCAT] WKC=" << final_wkc->first << "/" << final_wkc->second
+              << " valid on " << wkc_ok_cycles << "/" << total_cycles << " cyclic frames\n";
+    record_check("bus", "wkc", wkc_ok,
+                 "WKC " + std::to_string(final_wkc->first) + "/" +
+                     std::to_string(final_wkc->second) + " on " +
+                     std::to_string(wkc_ok_cycles) + "/" + std::to_string(total_cycles) +
+                     " cyclic frames");
 
     if (g_stop_requested.load(std::memory_order_acquire)) {
         std::cerr << "[SimuCAT] Demo interrupted by signal; discarding partial capture\n";
         return stopped_exit_status();
     }
     if (bus.pcap_write_errors() != 0U) {
-        std::cerr << "[SimuCAT] Demo failed: PCAP write failures: " << bus.pcap_write_errors() << "\n";
-        return 1;
+        std::cout << "[SimuCAT] RESULT: FAIL (" << (total_checks - passed_checks) << "/"
+                  << total_checks << " checks failed)\n";
+        DiagFields fields{};
+        fields.expected = "no PCAP write failures";
+        fields.actual = std::to_string(bus.pcap_write_errors()) + " PCAP write failure(s)";
+        return emit_diag("pcap_write", fields, safe_for_terminal(pcap_path));
     }
     if (!ok) {
-        std::cerr << "[SimuCAT] Demo failed: at least one axis is not in a healthy tracking state\n";
-        return 1;
+        std::cout << "[SimuCAT] RESULT: FAIL (" << (total_checks - passed_checks) << "/"
+                  << total_checks << " checks failed)\n";
+        std::string detail;
+        for (const auto& failed : failed_checks) {
+            if (!detail.empty()) detail += ", ";
+            detail += failed;
+        }
+        DiagFields fields{};
+        fields.expected = "all demo acceptance checks pass";
+        fields.actual = std::to_string(total_checks - passed_checks) + " check(s) failed";
+        return emit_diag("demo_acceptance", fields, detail);
     }
+    std::cout << "[SimuCAT] RESULT: PASS (" << passed_checks << "/" << total_checks
+              << " checks)\n";
     if (!pcap_path.empty() && recorder.packet_count() == 0U) {
-        std::cerr << "[SimuCAT] Demo failed: --pcap produced no frames\n";
-        return 1;
+        DiagFields fields{};
+        fields.expected = "at least one captured frame";
+        fields.actual = "0 frames";
+        return emit_diag("pcap_empty", fields, safe_for_terminal(pcap_path));
     }
 
     // Publish only after every acceptance check has passed.  On any earlier
@@ -924,9 +1029,9 @@ int cmd_demo_lexium3(const std::string& topo_path, const std::string& pcap_path,
     if (recorder.is_open()) {
         const bool pcap_closed = recorder.close();
         if (!pcap_closed) {
-            std::cerr << "[SimuCAT] Demo failed: PCAP finalization failed: "
-                      << recorder.last_error() << "\n";
-            return 1;
+            return emit_diag("pcap_finalize",
+                             diag_ea("capture published atomically", recorder.last_error()),
+                             safe_for_terminal(pcap_path));
         }
         pcap_guard.recorder = nullptr;
         const std::string pcap_warning = recorder.last_warning();
@@ -1058,22 +1163,25 @@ int cmd_run(const std::string& topo_path,
             const std::string& peer_ip,
             uint16_t peer_port,
             bool allow_unauthenticated,
-            uint64_t pcap_max_bytes) {
+            uint64_t pcap_max_bytes,
+            bool tui) {
     using namespace simucat;
     reset_signal_state();
     if (!install_signal_handlers()) {
-        std::cerr << "Failed to install signal handlers: " << std::strerror(errno) << "\n";
-        return 1;
+        return emit_diag("signal_setup",
+                         diag_ea("signal handlers installed", std::strerror(errno)), "");
     }
 
     auto loaded = sim::TopologyLoader::parse_file(topo_path);
     if (!loaded.ok) {
-        std::cerr << "Failed to parse topology: " << safe_for_terminal(loaded.error) << "\n";
-        return 1;
+        return emit_diag("topology_parse", diag_ea("a valid topology YAML", loaded.error),
+                         safe_for_terminal(topo_path));
     }
     if (pcap_collides_with_topology_inputs(topo_path, loaded.config, pcap_path)) {
-        std::cerr << "--pcap must not resolve to the topology or any referenced ESI input\n";
-        return 1;
+        return emit_diag("pcap_input_conflict",
+                         diag_ea("--pcap is a separate output path",
+                                 "--pcap resolves to the topology or a referenced ESI"),
+                         safe_for_terminal(pcap_path));
     }
 
     sim::RealTimeClock clock;
@@ -1082,27 +1190,27 @@ int cmd_run(const std::string& topo_path,
 
     std::string err;
     if (!sim::TopologyLoader::build_bus(loaded.config, bus, err)) {
-        std::cerr << "Failed to build bus: " << safe_for_terminal(err) << "\n";
-        return 1;
+        return emit_diag("topology_build", diag_ea("a bus built from the topology", err),
+                         safe_for_terminal(topo_path));
     }
 
     std::unique_ptr<sim::ITransport> transport;
     if (transport_kind == "udp") {
         auto udp = std::make_unique<sim::UdpTransport>();
         if (!udp->open(bind_ip, udp_port, peer_ip, peer_port, true, allow_unauthenticated)) {
-            std::cerr << "Failed to open UDP transport on " << safe_for_terminal(bind_ip)
-                      << ":" << udp_port << ": " << safe_for_terminal(udp->last_error())
-                      << errno_detail(udp->last_errno()) << "\n";
-            return 1;
+            return emit_diag("transport_open",
+                             diag_ea("UDP transport opened",
+                                     udp->last_error() + errno_detail(udp->last_errno())),
+                             safe_for_terminal(bind_ip) + ":" + std::to_string(udp_port));
         }
         transport = std::move(udp);
     } else if (transport_kind == "unix") {
         auto ux = std::make_unique<sim::UnixSocketTransport>();
         if (!ux->open(socket_path)) {
-            std::cerr << "Failed to open Unix socket '" << safe_for_terminal(socket_path)
-                      << "': " << safe_for_terminal(ux->last_error())
-                      << errno_detail(ux->last_errno()) << "\n";
-            return 1;
+            return emit_diag("transport_open",
+                             diag_ea("Unix socket opened",
+                                     ux->last_error() + errno_detail(ux->last_errno())),
+                             safe_for_terminal(socket_path));
         }
         transport = std::move(ux);
     }
@@ -1110,28 +1218,26 @@ int cmd_run(const std::string& topo_path,
     else if (transport_kind == "tap") {
         auto tap = std::make_unique<sim::TapTransport>();
         if (!tap->open(ifname)) {
-            std::cerr << "Failed to open TAP interface '" << safe_for_terminal(ifname)
-                      << "': " << safe_for_terminal(tap->last_error())
-                      << errno_detail(tap->last_errno()) << "\n";
-            return 1;
+            return emit_diag("transport_open",
+                             diag_ea("TAP interface opened",
+                                     tap->last_error() + errno_detail(tap->last_errno())),
+                             safe_for_terminal(ifname));
         }
         transport = std::move(tap);
     } else if (transport_kind == "veth") {
         auto veth = std::make_unique<sim::VethRawTransport>();
         if (!veth->open(ifname)) {
-            std::cerr << "Failed to open veth AF_PACKET interface '"
-                      << safe_for_terminal(ifname) << "': "
-                      << safe_for_terminal(veth->last_error())
-                      << errno_detail(veth->last_errno()) << "\n";
-            return 1;
+            return emit_diag("transport_open",
+                             diag_ea("veth AF_PACKET interface opened",
+                                     veth->last_error() + errno_detail(veth->last_errno())),
+                             safe_for_terminal(ifname));
         }
         transport = std::move(veth);
     }
 #endif
     else {
-        std::cerr << "Unsupported transport on this platform: "
-                  << safe_for_terminal(transport_kind) << "\n";
-        return 1;
+        return emit_diag("transport_unsupported",
+                         diag_ea("a transport supported on this platform", transport_kind), "");
     }
 
     // Bind/open the transport first, then create the capture.  Invalid
@@ -1139,8 +1245,10 @@ int cmd_run(const std::string& topo_path,
     // truncate or replace an existing capture file.
     if (!pcap_path.empty()) {
         if (!recorder.open_atomic(pcap_path, true, force_pcap, pcap_max_bytes)) {
-            std::cerr << "Failed to open pcap: " << safe_for_terminal(pcap_path)
-                      << " (" << safe_for_terminal(recorder.last_error()) << ")\n";
+            (void)emit_diag("pcap_open",
+                            diag_ea("pcap file opened for exclusive/forced output",
+                                    recorder.last_error()),
+                            safe_for_terminal(pcap_path));
             transport->close();
             return 1;
         }
@@ -1173,12 +1281,72 @@ int cmd_run(const std::string& topo_path,
 
     ServingTransport serving(*transport);
     if (recorder.is_open()) serving.watch_capture(&recorder);
-    bus.serve_transport(serving, g_stop_requested, 1);
+
+    // Read-only observation: sample per-axis following-error peaks for the
+    // end-of-run summary on every pass, and (with --tui) drive the live panel.
+    std::vector<int64_t> ferr_peak_abs(bus.slave_count(), 0);
+    uint64_t sample_count = 0U;
+    uint64_t last_sample_ns = 0U;
+    std::unique_ptr<simucat_cli::TuiMonitor> monitor;
+    if (tui) {
+        monitor = std::make_unique<simucat_cli::TuiMonitor>(
+            initial_transport_description,
+            recorder.is_open() ? pcap_path : std::string("disabled"));
+        std::string tui_error;
+        if (!monitor->enter(tui_error)) {
+            transport->close();
+            return emit_diag("tui_unavailable", diag_ea("an interactive terminal", tui_error),
+                             "--tui");
+        }
+    }
+    const auto steady_now = []() {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    const auto sample_servos = [&]() {
+        for (std::size_t i = 0; i < bus.slave_count(); ++i) {
+            const auto* servo =
+                dynamic_cast<const sim::Cia402ServoDevice*>(bus.slave(i).behavior.get());
+            if (servo == nullptr) continue;
+            const int32_t ferr = servo->following_error();
+            const int64_t abs_ferr =
+                ferr < 0 ? -static_cast<int64_t>(ferr) : static_cast<int64_t>(ferr);
+            if (abs_ferr > ferr_peak_abs[i]) ferr_peak_abs[i] = abs_ferr;
+        }
+        ++sample_count;
+    };
+    sample_servos();
+    last_sample_ns = steady_now();
+    const sim::TopologyGraph::ServeTickHook tick_hook = [&]() {
+        const uint64_t now = steady_now();
+        if (monitor != nullptr) {
+            simucat_cli::TuiStats stats{};
+            stats.frames_processed = bus.frames_processed();
+            stats.rx_frames = serving.rx_frames();
+            stats.tx_frames = serving.tx_frames();
+            stats.tx_wkc_sum = serving.tx_wkc_sum();
+            stats.last_tx_wkc = serving.last_tx_wkc();
+            stats.dropped_oversize = serving.dropped_oversize();
+            monitor->tick(bus, stats, now);
+            if (monitor->quit_requested()) {
+                g_stop_requested.store(true, std::memory_order_release);
+            }
+        }
+        if (now - last_sample_ns >= 100'000'000ULL) {
+            sample_servos();
+            last_sample_ns = now;
+        }
+    };
+    bus.serve_transport(serving, g_stop_requested, 1, tick_hook);
+    const bool quit_from_tui = monitor != nullptr && monitor->quit_requested();
+    if (monitor != nullptr) monitor->leave();
 
     const int received_signal = g_signal_number.load(std::memory_order_relaxed);
     if (received_signal != 0) {
         std::cout << "[SimuCAT] Received signal " << received_signal
                   << "; shutting down and finalizing outputs.\n";
+    } else if (quit_from_tui) {
+        std::cout << "[SimuCAT] TUI quit requested; shutting down and finalizing outputs.\n";
     }
 
     bool pcap_closed = true;
@@ -1189,8 +1357,9 @@ int cmd_run(const std::string& topo_path,
         }
         pcap_closed = recorder.close();
         if (!pcap_closed) {
-            std::cerr << "[SimuCAT] PCAP finalization failed: "
-                      << safe_for_terminal(recorder.last_error()) << "\n";
+            (void)emit_diag("pcap_finalize",
+                            diag_ea("capture published atomically", recorder.last_error()),
+                            safe_for_terminal(pcap_path));
         }
         const std::string pcap_warning = recorder.last_warning();
         if (!pcap_warning.empty()) {
@@ -1202,15 +1371,23 @@ int cmd_run(const std::string& topo_path,
     bool failed = false;
     const std::string transport_error = serving.last_error();
     if (!transport_error.empty()) {
-        std::cerr << "[SimuCAT] Transport error: " << safe_for_terminal(transport_error)
-                  << errno_detail(serving.last_errno()) << "\n";
+        (void)emit_diag("transport_io",
+                        diag_ea("transport serves frames without I/O error",
+                                transport_error + errno_detail(serving.last_errno())),
+                        "");
         failed = true;
-    } else if (received_signal == 0 && !transport->is_open()) {
-        std::cerr << "[SimuCAT] Transport closed unexpectedly without an error\n";
+    } else if (received_signal == 0 && !quit_from_tui && !transport->is_open()) {
+        (void)emit_diag("transport_closed",
+                        diag_ea("transport stays open until shutdown",
+                                "transport closed unexpectedly"),
+                        "");
         failed = true;
     }
     if (bus.pcap_write_errors() != 0U) {
-        std::cerr << "[SimuCAT] PCAP write failures: " << bus.pcap_write_errors() << "\n";
+        (void)emit_diag("pcap_write",
+                        diag_ea("no PCAP write failures",
+                                std::to_string(bus.pcap_write_errors()) + " write failure(s)"),
+                        safe_for_terminal(pcap_path));
         failed = true;
     }
     if (!pcap_closed) failed = true;
@@ -1230,12 +1407,49 @@ int cmd_run(const std::string& topo_path,
         std::cout << " pcap_packets=" << recorder.packet_count()
                   << " pcap_bytes=" << recorder.byte_count();
     }
-    std::cout << "\n" << std::flush;
+    std::cout << "\n";
+
+    // End-of-run result summary: the same per-axis tokens as demo-lexium3
+    // (SW/Err/Pos/Cmd/FErr/FErrPeak/SYNC0) plus the WKC counters, so a run can
+    // be read without opening the PCAP.
+    std::cout << "[SimuCAT] Result summary (run):\n";
+    for (std::size_t i = 0; i < bus.slave_count(); ++i) {
+        const auto& node = bus.slave(i);
+        const auto* servo = dynamic_cast<const sim::Cia402ServoDevice*>(node.behavior.get());
+        const auto& dc = node.esc.dc_state();
+        std::cout << "  Axis " << i << " (" << safe_for_terminal(node.name) << ")"
+                  << " AL=" << al_state_text(node.esc.al_state());
+        if (servo != nullptr) {
+            const int32_t target = static_cast<int32_t>(node.od.get_u32(0x607AU));
+            std::cout << " SW=" << hex_u16(servo->statusword())
+                      << " Err=" << hex_u16(servo->error_code())
+                      << " Pos=" << servo->actual_position()
+                      << " Cmd=" << target
+                      << " FErr=" << servo->following_error()
+                      << " FErrPeak=" << ferr_peak_abs[i]
+                      << " brake=" << (servo->brake_released() ? "released" : "engaged")
+                      << " SYNC0=" << dc.sync0_count
+                      << " DC_Delay=" << dc.system_time_delay_ns << "ns";
+        } else {
+            std::cout << " SYNC0=" << dc.sync0_count
+                      << " DC_Delay=" << dc.system_time_delay_ns << "ns";
+        }
+        std::cout << "\n";
+    }
+    std::cout << "[SimuCAT] WKC: rx_frames=" << serving.rx_frames()
+              << " tx_frames=" << serving.tx_frames()
+              << " tx_datagrams=" << serving.tx_datagrams()
+              << " tx_wkc_sum=" << serving.tx_wkc_sum()
+              << " last_tx_wkc=" << serving.last_tx_wkc()
+              << " dropped_oversize=" << serving.dropped_oversize() << "\n";
+    std::cout << "[SimuCAT] RESULT: " << (failed ? "FAIL" : "PASS") << " ("
+              << (failed ? "service stopped with errors" : "clean shutdown")
+              << ", samples=" << sample_count << ")\n"
+              << std::flush;
 
     if (failed) return 1;
     return stopped_exit_status();
 }
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1284,7 +1498,7 @@ int main(int argc, char** argv) {
         const auto eq = arg.find('=');
         const auto is_boolean_option = [](const std::string& option) {
             return option == "--force" || option == "--allow-unauthenticated" ||
-                   option == "--require-phase1";
+                   option == "--require-phase1" || option == "--tui";
         };
         const bool is_boolean_flag = is_boolean_option(arg);
         if (eq != std::string::npos) {
@@ -1388,7 +1602,7 @@ int main(int argc, char** argv) {
     if (subcmd == "run") {
         const auto tr = opt("--transport", "udp");
         std::vector<std::string> allowed = {"--topology", "--transport", "--pcap",
-                                            "--force", "--pcap-max-bytes"};
+                                            "--force", "--pcap-max-bytes", "--tui"};
         if (tr == "udp") {
             allowed.push_back("--bind");
             allowed.push_back("--port");
@@ -1520,9 +1734,14 @@ int main(int argc, char** argv) {
             }
         }
 
+        const bool tui = options.count("--tui") != 0U;
+        if (tui && ::isatty(STDOUT_FILENO) == 0) {
+            std::cerr << "--tui requires an interactive terminal (stdout is not a TTY)\n";
+            return kUsageError;
+        }
         return cmd_run(topo, tr, bind, udp_port, sock, ifname, pcap,
                        options.count("--force") != 0U, peer_ip, peer_port,
-                       allow_unauthenticated, *pcap_max_opt);
+                       allow_unauthenticated, *pcap_max_opt, tui);
     }
 
     return kUsageError;
