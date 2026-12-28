@@ -12,7 +12,8 @@ add_library(ecat_sim STATIC
 add_library(simucat::ecat_sim ALIAS ecat_sim)
 
 target_include_directories(ecat_sim PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 target_link_libraries(ecat_sim PUBLIC
@@ -20,5 +21,5 @@ target_link_libraries(ecat_sim PUBLIC
     simucat::ecat_esi
     simucat::ecat_sii
     Threads::Threads
-    simucat_warnings
+    PRIVATE $<BUILD_INTERFACE:simucat_warnings>
 )

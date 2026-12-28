@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      # actions/checkout v4.2.2, pinned to an immutable commit.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install build and L2 tools
+        run: sudo apt-get update && sudo apt-get install -y tshark python3
+      - name: Configure and build
+        run: cmake --preset linux-release && cmake --build --preset linux-release -j4
+      - name: Unit, CLI-contract and L2 capture tests
+        run: ctest --preset linux-release --output-on-failure
+      - name: Release Makefile check (demo + tshark)
+        run: make -j4 check-release
+      - name: Debug ASan/UBSan build and tests
+        run: |
+          cmake -S . -B build/asan -DCMAKE_BUILD_TYPE=Debug \
+            -DSIMUCAT_BUILD_TESTS=ON -DSIMUCAT_ENABLE_ASAN=ON
+          cmake --build build/asan -j4
+          ctest --test-dir build/asan --output-on-failure
+      - name: Makefile ASan/UBSan gate (fail on recovery-enabled UB)
+        run: make -j4 check-asan
+      - name: Install, package and downstream consumer smoke test
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/build/stage"
+          cmake --install build/linux-release --prefix "$STAGE"
+          cmake -S tests/integration/install_consumer -B build/consumer \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$STAGE"
+          cmake --build build/consumer
+          ./build/consumer/simucat-consumer
+
+          # Do not run from the repository root: a cwd-first data lookup would
+          # hide a broken installed data path.  The downstream consumer above
+          # intentionally does not set C++20 and proves the exported feature.
+          RUN_DIR="$(mktemp -d)"
+          (cd "$RUN_DIR" && env -u SIMUCAT_TOPOLOGY "$STAGE/bin/simucat" demo-lexium3 --cycles 50)
+
+          (cd build/linux-release && cpack -G TGZ)
+          TGZ="$(find build/linux-release -maxdepth 1 -name 'simucat-*.tar.gz' -print -quit)"
+          test -n "$TGZ"
+          # Capture the listing once.  Piping tar into `grep -q` under
+          # `set -o pipefail` makes grep close the pipe early, so tar can
+          # fail with SIGPIPE (141) after the first successful match.
+          TGZ_LIST="$RUN_DIR/simucat-tgz.list"
+          tar -tzf "$TGZ" >"$TGZ_LIST"
+          grep -q '^simucat-.*/bin/simucat$' "$TGZ_LIST"
+          grep -q 'devices/topologies/lexium18me_3axis_csp.yaml$' "$TGZ_LIST"
+          grep -q 'include/simucat/proto/ecat_frame.hpp$' "$TGZ_LIST"
+          grep -q 'README.md$' "$TGZ_LIST"
+          grep -q 'LICENSE$' "$TGZ_LIST"
+          grep -q 'hardware-verification.md$' "$TGZ_LIST"
+
+          UNPACK_DIR="$(mktemp -d)"
+          tar -xzf "$TGZ" -C "$UNPACK_DIR"
+          BIN="$(find "$UNPACK_DIR" -path '*/bin/simucat' -type f -print -quit)"
+          test -n "$BIN"
+          (cd "$RUN_DIR" && env -u SIMUCAT_TOPOLOGY "$BIN" demo-lexium3 --cycles 50)
+
+  macos-unit:
+    # macos-14 has been retired from GitHub-hosted runners; macos-15 is the
+    # current standard (arm64) label.  x64 would be macos-15-intel.
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: CMake debug build and tests
+        run: |
+          cmake --preset macos-debug
+          cmake --build --preset macos-debug -j4
+          ctest --preset macos-debug --output-on-failure
+      - name: Offline Makefile checks
+        run: make -j4 check-local
+      - name: Relocated install and default data lookup
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/build/macos-stage"
+          cmake --install build/macos-debug --prefix "$STAGE"
+          RUN_DIR="$(mktemp -d)"
+          (cd "$RUN_DIR" && env -u SIMUCAT_TOPOLOGY "$STAGE/bin/simucat" demo-lexium3 --cycles 50)
+  linux-l3-soem:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v4.2.2, pinned to an immutable commit.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build documented SOEM container and run L3
+        run: docker compose -f docker/docker-compose.ci.yml up --build --abort-on-container-exit
+      - name: Remove L3 container
+        if: always()
+        run: docker compose -f docker/docker-compose.ci.yml down --remove-orphans

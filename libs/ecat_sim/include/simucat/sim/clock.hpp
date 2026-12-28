@@ -34,19 +34,39 @@ private:
     std::atomic<uint64_t> now_ns_;
 };
 
-// Monotonic host wall-clock in nanoseconds (for live SOEM/IgH/UDP/UnixSocket execution).
+// Monotonic host wall-clock in nanoseconds.  Real-time captures need an epoch
+// compatible with libpcap (UTC Unix time), while DC/live logic needs a clock
+// that never jumps backward.  Sampling system_clock and clamping to the last
+// returned value provides both: a forward host clock correction is observed
+// immediately, a backward correction never rewinds simulation time.
 class RealTimeClock final : public ISimClock {
 public:
-    RealTimeClock() noexcept : epoch_(std::chrono::steady_clock::now()) {}
+    RealTimeClock() noexcept : last_ns_(wall_now_ns()) {}
 
     [[nodiscard]] uint64_t now_ns() const noexcept override {
-        const auto elapsed = std::chrono::steady_clock::now() - epoch_;
-        return static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+        const uint64_t observed = wall_now_ns();
+        for (;;) {
+            uint64_t previous = last_ns_.load(std::memory_order_relaxed);
+            if (observed <= previous) return previous;
+            if (last_ns_.compare_exchange_weak(previous, observed,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+                return observed;
+            }
+        }
     }
 
 private:
-    std::chrono::steady_clock::time_point epoch_;
+    static uint64_t wall_now_ns() noexcept {
+        const auto since_epoch =
+            std::chrono::system_clock::now().time_since_epoch();
+        if (since_epoch.count() <= 0) return 0U;
+        const auto nanos =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(since_epoch).count();
+        return nanos > 0 ? static_cast<uint64_t>(nanos) : 0U;
+    }
+
+    mutable std::atomic<uint64_t> last_ns_;
 };
 
 }  // namespace simucat::sim

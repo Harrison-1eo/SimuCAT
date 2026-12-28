@@ -1,0 +1,14 @@
+SimuCAT
+Copyright (c) 2026 SimuCAT contributors.
+
+SimuCAT source code, documentation and the independently authored reference
+fixture devices/esi/lexium18me_reference.xml are licensed under the MIT License
+in LICENSE.  The fixture is a project-authored, synthetic interoperability test
+file; it is not the Schneider Electric vendor ESI document.  No Schneider
+Electric vendor documentation or ESI file is included in this repository or
+its release packages.
+
+Development and verification tools (SOEM, tshark/Wireshark, Docker build
+components) are not linked into the shipped SimuCAT binary.  Their respective
+licenses apply when they are obtained separately or installed by the Docker/CI
+configuration.  See THIRD_PARTY_NOTICES.md for details.

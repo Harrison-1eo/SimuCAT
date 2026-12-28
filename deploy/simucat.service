@@ -1,0 +1,83 @@
+# SimuCAT systemd unit TEMPLATE.
+#
+# This file is a template that ships in the source tree; CMake does not install
+# it and nothing enables it automatically.  Copy it to the target host, replace
+# every <PLACEHOLDER>, then install it:
+#
+#   sudo cp deploy/simucat.service /etc/systemd/system/simucat.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now simucat
+#
+# Full procedure, health check and rollback: docs/runbook.md
+#
+# ---------------------------------------------------------------------------
+# PLACEHOLDERS
+#   <SIMUCAT_BIN>     absolute path of the installed binary, e.g.
+#                     /opt/simucat/bin/simucat
+#   <TOPOLOGY_YAML>   topology file, e.g.
+#                     /opt/simucat/share/simucat/devices/topologies/lexium18me_3axis_csp.yaml
+#   <TRANSPORT_ARGS>  pick ONE transport (see "simucat run --help"):
+#                       --transport unix --socket /run/simucat/simucat.sock
+#                       --transport udp --bind 127.0.0.1 --port 34980 \
+#                           --peer-ip 127.0.0.1 --peer-port 34981
+#                       --transport tap --interface <ifname>
+#                       --transport veth --interface <ifname>
+#                     UDP without a fixed peer, or any bind outside 127.0.0.0/8,
+#                     fails closed and needs --allow-unauthenticated.  That flag
+#                     and raw tap/veth are for isolated trusted networks only.
+#
+# SCOPE: SimuCAT Phase 1 serves a *virtual* EtherCAT bus.  This unit does not
+# open the EtherCAT NIC, does not talk to real drives and is not a substitute
+# for the IgH master.  The real-hardware bench tool is a separate SOEM-based
+# probe; see docs/hardware-verification.md and docs/runbook.md.
+
+[Unit]
+Description=SimuCAT EtherCAT virtual bus service
+Documentation=file:/opt/simucat/share/doc/SimuCAT/docs/runbook.md
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=<SIMUCAT_BIN> run --topology <TOPOLOGY_YAML> <TRANSPORT_ARGS>
+# Restart after a crash/runtime failure (exit 1) but never on a clean stop
+# (SIGTERM during `systemctl stop` exits 0) or after a usage error (exit 2),
+# which cannot fix itself.  SimuCAT exits 0/1/2 for success/runtime/usage.
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+TimeoutStopSec=20
+# run handles SIGTERM by closing the transport and finalizing the PCAP prefix.
+KillSignal=SIGTERM
+KillMode=mixed
+
+# --- logging: journald only, no log files of our own -----------------------
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=simucat
+
+# --- unprivileged execution ------------------------------------------------
+User=simucat
+Group=simucat
+# Needed only for "--transport unix --socket /run/simucat/simucat.sock":
+RuntimeDirectory=simucat
+RuntimeDirectoryMode=0750
+# Where PCAP captures are written (adjust to your --pcap argument):
+StateDirectory=simucat
+WorkingDirectory=/var/lib/simucat
+
+# --- hardening -------------------------------------------------------------
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/simucat
+# Only --transport tap|veth needs network capabilities; leave these commented
+# out for unix/udp transports:
+#AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

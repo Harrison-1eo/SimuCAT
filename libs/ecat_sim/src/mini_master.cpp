@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 
 #include "simucat/proto/endian.hpp"
@@ -9,21 +10,111 @@
 
 namespace simucat::sim {
 
+namespace {
+bool resolve_mailbox_layout(MiniMaster& master, uint16_t station_addr,
+                            uint16_t& sm0_addr, uint16_t& sm0_size,
+                            uint16_t& sm1_addr, uint16_t& sm1_size) {
+    if (sm0_addr != 0U && sm0_size != 0U && sm1_addr != 0U && sm1_size != 0U) {
+        return true;
+    }
+    const auto id = master.read_sii_identity(station_addr);
+    if (!id.has_value()) return false;
+    if (sm0_addr == 0U) sm0_addr = id->rx_mbox_offset;
+    if (sm0_size == 0U) sm0_size = id->rx_mbox_size;
+    if (sm1_addr == 0U) sm1_addr = id->tx_mbox_offset;
+    if (sm1_size == 0U) sm1_size = id->tx_mbox_size;
+    return sm0_addr != 0U && sm0_size != 0U && sm1_addr != 0U && sm1_size != 0U;
+}
+
+bool sdo_response_has_target(std::span<const uint8_t> body, uint16_t index,
+                             uint8_t sub_index) noexcept {
+    // CoE header(2) + SDO command(1) + Index(2) + SubIndex(1).
+    return body.size() >= 6U && proto::read_u16_le(body.data() + 3U) == index &&
+           body[5] == sub_index;
+}
+// RAII one-operation deadline.  Nested high-level calls (for example SDO
+// layout discovery inside sdo_upload) inherit the outer budget instead of
+// restarting it and multiplying recv_timeout_ms.
+class OperationDeadlineScope {
+public:
+    OperationDeadlineScope(std::optional<std::chrono::steady_clock::time_point>& slot,
+                           int timeout_ms)
+        : slot_(slot), installed_(!slot_.has_value()) {
+        if (installed_) {
+            slot_ = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::max(0, timeout_ms));
+        }
+    }
+    ~OperationDeadlineScope() {
+        if (installed_) slot_.reset();
+    }
+    OperationDeadlineScope(const OperationDeadlineScope&) = delete;
+    OperationDeadlineScope& operator=(const OperationDeadlineScope&) = delete;
+
+private:
+    std::optional<std::chrono::steady_clock::time_point>& slot_;
+    bool installed_;
+};
+}  // namespace
+
 MiniMaster::MiniMaster(ITransport& transport, int recv_timeout_ms)
     : transport_(transport), recv_timeout_ms_(recv_timeout_ms) {}
 
 std::optional<std::vector<uint8_t>> MiniMaster::transact_frame(const proto::FrameBuilder& builder) {
     auto tx = builder.build();
+    auto tx_view = proto::FrameView::parse(tx);
+    if (!tx_view) return std::nullopt;
     if (!transport_.send_frame(tx)) {
         return std::nullopt;
     }
+    const auto deadline = effective_deadline();
+    const bool bounded = recv_timeout_ms_ > 0;
     std::vector<uint8_t> rx(proto::kMaxEthFrameSize + 64U, 0U);
-    auto n = transport_.recv_frame(rx, recv_timeout_ms_);
-    if (!n.has_value()) {
-        return std::nullopt;
+    for (;;) {
+        rx.resize(proto::kMaxEthFrameSize + 64U);
+        int wait_ms = recv_timeout_ms_;
+        if (bounded) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (remaining <= 0) return std::nullopt;
+            wait_ms = static_cast<int>(std::min<int64_t>(remaining, recv_timeout_ms_));
+            if (wait_ms <= 0) wait_ms = 1;
+        }
+        auto n = transport_.recv_frame(rx, wait_ms);
+        if (!n.has_value()) return std::nullopt;
+        rx.resize(*n);
+        auto rx_view = proto::FrameView::parse(rx);
+        bool matches = rx_view && rx_view->datagram_count() == tx_view->datagram_count();
+        // Correlate every reply datagram with the request: stale, reordered or
+        // unrelated EtherCAT frames must never be consumed as this transaction's
+        // register/PDO data.  APxx auto-increment legitimately changes ADP, so
+        // only ADP is exempt for those commands.
+        for (std::size_t i = 0; matches && i < tx_view->datagram_count(); ++i) {
+            auto a = tx_view->datagram_at(i);
+            auto b = rx_view->datagram_at(i);
+            if (!a || !b) { matches = false; break; }
+            if (a->raw_cmd() != b->raw_cmd() || a->idx() != b->idx() ||
+                a->ado() != b->ado() || a->data().size() != b->data().size()) {
+                matches = false;
+                break;
+            }
+            if (!proto::is_auto_increment_cmd(a->cmd()) &&
+                !proto::is_broadcast_cmd(a->cmd()) && a->adp() != b->adp()) {
+                matches = false;
+                break;
+            }
+            if (proto::is_logical_cmd(a->cmd()) &&
+                a->logical_addr() != b->logical_addr()) {
+                matches = false;
+                break;
+            }
+        }
+        if (matches) return rx;
+        // A wrong/duplicate reply is discarded and we keep waiting for the
+        // actual reply within the SAME transaction deadline.  Returning early
+        // used to leave the correct reply queued and desynchronise the stream.
+        if (!bounded) return std::nullopt;
     }
-    rx.resize(*n);
-    return rx;
 }
 
 std::optional<uint16_t> MiniMaster::brd(uint16_t ado, std::span<uint8_t> data) {
@@ -173,9 +264,12 @@ std::optional<uint32_t> MiniMaster::read_sii_u32(uint16_t station_addr, uint16_t
     auto wkc = fpwr(station_addr, 0x0502U, cmd);
     if (!wkc || *wkc != 1U) return std::nullopt;
 
-    // Poll until not busy (bit 15 == 0)
+    // Poll until not busy (bit 15 == 0), bounded by one caller-level timeout
+    // rather than multiplying recv_timeout_ms by 20 per SII word.
+    const auto deadline = effective_deadline();
     bool ready = false;
     for (int tries = 0; tries < 20; ++tries) {
+        if (recv_timeout_ms_ > 0 && std::chrono::steady_clock::now() >= deadline) break;
         std::array<uint8_t, 2> st{};
         auto rwkc = fprd(station_addr, 0x0502U, st);
         if (!rwkc || *rwkc != 1U) return std::nullopt;
@@ -195,6 +289,7 @@ std::optional<uint32_t> MiniMaster::read_sii_u32(uint16_t station_addr, uint16_t
 }
 
 std::optional<SiiIdentity> MiniMaster::read_sii_identity(uint16_t station_addr) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
     auto v = read_sii_u32(station_addr, 0x0008U);
     auto p = read_sii_u32(station_addr, 0x000AU);
     auto r = read_sii_u32(station_addr, 0x000CU);
@@ -280,9 +375,12 @@ bool MiniMaster::send_mailbox_req(uint16_t station_addr,
 std::optional<std::vector<uint8_t>> MiniMaster::recv_mailbox_resp(uint16_t station_addr,
                                                                   uint16_t sm1_addr,
                                                                   uint16_t sm1_size) {
-    // Poll SM1 Status register (0x080D) bit 3 (0x08 = Mailbox Full)
+    // Poll SM1 Status register (0x080D) bit 3 (0x08 = Mailbox Full), bounded
+    // by one overall timeout instead of 32 times the per-transaction timeout.
+    const auto deadline = effective_deadline();
     bool ready = false;
     for (int i = 0; i < 32; ++i) {
+        if (recv_timeout_ms_ > 0 && std::chrono::steady_clock::now() >= deadline) break;
         std::array<uint8_t, 1> st{};
         auto wkc = fprd(station_addr, 0x080DU, st);
         if (wkc && *wkc == 1U && (st[0] & 0x08U) != 0U) {
@@ -298,7 +396,30 @@ std::optional<std::vector<uint8_t>> MiniMaster::recv_mailbox_resp(uint16_t stati
 
     MailboxHeader hdr;
     if (!MailboxHeader::decode(buf, hdr)) return std::nullopt;
-    if (kMailboxHeaderSize + hdr.length > buf.size()) return std::nullopt;
+    // A response we did not ask for must not be interpreted as a CoE answer.
+    // Check protocol type, destination station address and the (1..7) mailbox
+    // counter; reject zero/replayed counters and malformed lengths.
+    if (hdr.type != MailboxType::CoE) return std::nullopt;
+    if (hdr.address != station_addr) return std::nullopt;
+    if (hdr.counter == 0U) return std::nullopt;
+    if (hdr.length == 0U || kMailboxHeaderSize + hdr.length > buf.size()) return std::nullopt;
+    const auto last = last_rx_counter_.find(station_addr);
+    if (last != last_rx_counter_.end()) {
+        // Each sender increments the 3-bit mailbox counter 1..7 on every
+        // mailbox reply.  Require the exact successor: this rejects both a
+        // duplicate and a replay of any older response, not only the last one.
+        // After a peer restart the caller can call reset_mailbox_counters().
+        const uint8_t expected = static_cast<uint8_t>((last->second % 7U) + 1U);
+        if (hdr.counter != expected) {
+            // The mailbox datagram was already consumed by the FPRD above.
+            // Record the peer's real counter so a single lost/extra response
+            // cannot permanently desynchronise every subsequent SDO forever.
+            // This response is still rejected for the caller as unexpected.
+            last_rx_counter_[station_addr] = hdr.counter;
+            return std::nullopt;
+        }
+    }
+    last_rx_counter_[station_addr] = hdr.counter;
     return std::vector<uint8_t>(buf.begin() + static_cast<std::ptrdiff_t>(kMailboxHeaderSize),
                                 buf.begin() + static_cast<std::ptrdiff_t>(kMailboxHeaderSize + hdr.length));
 }
@@ -312,8 +433,15 @@ SdoResult MiniMaster::sdo_download(uint16_t station_addr,
                                    uint16_t sm0_size,
                                    uint16_t sm1_addr,
                                    uint16_t sm1_size) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
     SdoResult res;
-    const bool use_expedited = (!complete_access && data.size() <= 4U);
+    if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
+        return res;
+    }
+    // n is a two-bit field (0..3 unused bytes).  A zero-length value cannot
+    // be represented as 4-n (n=4 would carry into the complete-access bit,
+    // turning 0x23 into 0x33); it must use normal transfer with size 0.
+    const bool use_expedited = (!complete_access && !data.empty() && data.size() <= 4U);
 
     if (use_expedited) {
         std::vector<uint8_t> coe(10U, 0U);
@@ -329,6 +457,7 @@ SdoResult MiniMaster::sdo_download(uint16_t station_addr,
         }
         auto resp = recv_mailbox_resp(station_addr, sm1_addr, sm1_size);
         if (!resp || resp->size() < 10U) return res;
+        if (!sdo_response_has_target(*resp, index, sub_index)) return res;
         if ((*resp)[2] == 0x80U) {
             res.abort_code = proto::read_u32_le(resp->data() + 6);
             return res;
@@ -356,16 +485,20 @@ SdoResult MiniMaster::sdo_download(uint16_t station_addr,
     }
     auto resp = recv_mailbox_resp(station_addr, sm1_addr, sm1_size);
     if (!resp || resp->size() < 10U) return res;
+    if (!sdo_response_has_target(*resp, index, sub_index)) return res;
     if ((*resp)[2] == 0x80U) {
         res.abort_code = proto::read_u32_le(resp->data() + 6);
         return res;
     }
     if (((*resp)[2] >> 5U) != 3U) return res;
 
-    // Send remaining segments if data exceeded first frame
+    // Send remaining segments if data exceeded first frame.  In CoE the
+    // mailbox frame length carries the segment payload; use the full space
+    // available in a 9-byte mailbox+CoE+SDO-segment envelope rather than the
+    // historical seven CANopen bytes.
     std::size_t offset = first_chunk;
     uint8_t toggle = 0U;
-    const std::size_t max_seg = (sm0_size > 9U) ? static_cast<std::size_t>(sm0_size - 9U) : 7U;
+    const std::size_t max_seg = sm0_size > 9U ? static_cast<std::size_t>(sm0_size - 9U) : 1U;
     while (offset < data.size()) {
         const std::size_t chunk = std::min(data.size() - offset, max_seg);
         const bool is_last = (offset + chunk >= data.size());
@@ -385,7 +518,8 @@ SdoResult MiniMaster::sdo_download(uint16_t station_addr,
         }
         auto sresp = recv_mailbox_resp(station_addr, sm1_addr, sm1_size);
         if (!sresp || sresp->size() < 3U) return res;
-        if ((*sresp)[2] == 0x80U && sresp->size() >= 10U) {
+        if ((*sresp)[2] == 0x80U) {
+            if (sresp->size() < 10U || !sdo_response_has_target(*sresp, index, sub_index)) return res;
             res.abort_code = proto::read_u32_le(sresp->data() + 6);
             return res;
         }
@@ -408,7 +542,11 @@ SdoResult MiniMaster::sdo_upload(uint16_t station_addr,
                                  uint16_t sm0_size,
                                  uint16_t sm1_addr,
                                  uint16_t sm1_size) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
     SdoResult res;
+    if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
+        return res;
+    }
     std::vector<uint8_t> coe(10U, 0U);
     proto::write_u16_le(coe.data(), 0x2000U);  // SDO Request
     coe[2] = static_cast<uint8_t>(0x40U | (complete_access ? 0x10U : 0x00U));  // CCS=2
@@ -420,6 +558,7 @@ SdoResult MiniMaster::sdo_upload(uint16_t station_addr,
     }
     auto resp = recv_mailbox_resp(station_addr, sm1_addr, sm1_size);
     if (!resp || resp->size() < 10U) return res;
+    if (!sdo_response_has_target(*resp, index, sub_index)) return res;
 
     const uint8_t cmd = (*resp)[2];
     if (cmd == 0x80U) {
@@ -440,13 +579,18 @@ SdoResult MiniMaster::sdo_upload(uint16_t station_addr,
 
     // Normal / Segmented Upload
     const uint32_t total_size = proto::read_u32_le(resp->data() + 6);
+    if (total_size > 65536U) {
+        res.abort_code = 0x06070012U;  // SDO abort: data type too high
+        return res;
+    }
     if (resp->size() > 10U) {
         const std::size_t avail = std::min<std::size_t>(total_size, resp->size() - 10U);
         res.data.insert(res.data.end(), resp->begin() + 10, resp->begin() + 10 + static_cast<std::ptrdiff_t>(avail));
     }
 
     uint8_t toggle = 0U;
-    while (res.data.size() < total_size) {
+    std::size_t iterations = 0U;
+    while (res.data.size() < total_size && iterations++ < 16384U) {
         std::vector<uint8_t> req(10U, 0U);
         proto::write_u16_le(req.data(), 0x2000U);
         req[2] = static_cast<uint8_t>(0x60U | (static_cast<unsigned>(toggle) << 4U));  // CCS=3
@@ -456,7 +600,8 @@ SdoResult MiniMaster::sdo_upload(uint16_t station_addr,
         auto sresp = recv_mailbox_resp(station_addr, sm1_addr, sm1_size);
         if (!sresp || sresp->size() < 4U) return res;
         const uint8_t scmd = (*sresp)[2];
-        if (scmd == 0x80U && sresp->size() >= 10U) {
+        if (scmd == 0x80U) {
+            if (sresp->size() < 10U || !sdo_response_has_target(*sresp, index, sub_index)) return res;
             res.abort_code = proto::read_u32_le(sresp->data() + 6);
             return res;
         }
@@ -467,8 +612,16 @@ SdoResult MiniMaster::sdo_upload(uint16_t station_addr,
         const uint8_t n = static_cast<uint8_t>((scmd >> 1U) & 0x07U);
         const bool is_last = (scmd & 0x01U) != 0U;
         std::size_t valid = raw_bytes;
-        if (raw_bytes <= 7U && n <= raw_bytes) valid = raw_bytes - n;
-        if (res.data.size() + valid > total_size) valid = total_size - res.data.size();
+        if (raw_bytes == 7U) {
+            valid = 7U - std::min<std::size_t>(n, 7U);
+        } else if (raw_bytes > 7U) {
+            if (n != 0U) return res;
+        } else if (!is_last) {
+            return res;
+        }
+        if (!is_last && (valid == 0U || (raw_bytes == 7U && n != 0U))) return res;
+        if (res.data.size() + valid > total_size) return res;
+        if (valid == 0U && !is_last) return res;  // no progress: never spin forever on a broken peer
         res.data.insert(res.data.end(), sresp->begin() + 3, sresp->begin() + 3 + static_cast<std::ptrdiff_t>(valid));
 
         toggle ^= 1U;
@@ -479,13 +632,17 @@ SdoResult MiniMaster::sdo_upload(uint16_t station_addr,
     return res;
 }
 
-std::vector<uint16_t> MiniMaster::sdo_info_od_list(uint16_t station_addr,
-                                                   uint16_t list_type,
-                                                   uint16_t sm0_addr,
-                                                   uint16_t sm0_size,
-                                                   uint16_t sm1_addr,
-                                                   uint16_t sm1_size) {
-    std::vector<uint16_t> out;
+SdoOdListResult MiniMaster::sdo_info_od_list(uint16_t station_addr,
+                                             uint16_t list_type,
+                                             uint16_t sm0_addr,
+                                             uint16_t sm0_size,
+                                             uint16_t sm1_addr,
+                                             uint16_t sm1_size) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
+    SdoOdListResult out;
+    if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
+        return out;
+    }
     std::vector<uint8_t> req(8U, 0U);
     proto::write_u16_le(req.data(), 0x8000U);  // CoE Service = SDO Info (8)
     req[2] = 0x01U;  // Get OD List Req
@@ -496,21 +653,76 @@ std::vector<uint16_t> MiniMaster::sdo_info_od_list(uint16_t station_addr,
     }
 
     bool first = true;
-    while (true) {
+    uint16_t expected_frags = 0U;
+    std::size_t total_bytes = 0U;
+    for (std::size_t fragments = 0; fragments < 1024U; ++fragments) {
         auto resp = recv_mailbox_resp(station_addr, sm1_addr, sm1_size);
-        if (!resp || resp->size() < 6U) break;
-        const uint8_t op = static_cast<uint8_t>((*resp)[2] & 0x7FU);
-        if (op != 0x02U) break;
+        if (!resp || resp->size() < 6U) return out;
+        total_bytes += resp->size();
+        if (total_bytes > 1024U * 1024U) return out;
+
+        const uint8_t opbyte = (*resp)[2];
+        const uint8_t op = static_cast<uint8_t>(opbyte & 0x7FU);
+        if (op == 0x07U) {  // SDO Info Error
+            if (resp->size() >= 10U) out.abort_code = proto::read_u32_le(resp->data() + 6);
+            out.ok = false;
+            out.indices.clear();
+            out.counts.fill(0U);
+            return out;
+        }
+        if (op != 0x02U) return out;
+        if (resp->size() < 6U) return out;
         const uint16_t frags_left = proto::read_u16_le(resp->data() + 4);
+        const bool incomplete = (opbyte & 0x80U) != 0U;
+        if (incomplete != (frags_left != 0U)) return out;
+
+        if (first) {
+            if (list_type == 0U) {
+                // ListType 0 is a different payload: echoed ListType then five
+                // u16 object counts.  It is never an index array.
+                if (frags_left != 0U || resp->size() < 18U) return out;
+                if (proto::read_u16_le(resp->data() + 6) != 0U) return out;
+                for (std::size_t i = 0; i < out.counts.size(); ++i) {
+                    out.counts[i] = proto::read_u16_le(resp->data() + 8U + i * 2U);
+                }
+                out.ok = true;
+                return out;
+            }
+            if (frags_left > 1023U) return out;
+            expected_frags = frags_left;
+            if (resp->size() < 8U) return out;
+            if (proto::read_u16_le(resp->data() + 6) != list_type) return out;
+        } else {
+            if (expected_frags == 0U || frags_left != expected_frags - 1U) return out;
+            expected_frags = frags_left;
+        }
+
+        const std::size_t before = out.indices.size();
         std::size_t pos = first ? 8U : 6U;
+        if (resp->size() < pos || ((resp->size() - pos) % 2U) != 0U) return out;
         first = false;
         while (pos + 2U <= resp->size()) {
-            out.push_back(proto::read_u16_le(resp->data() + pos));
+            if (out.indices.size() >= 65536U) return out;
+            out.indices.push_back(proto::read_u16_le(resp->data() + pos));
             pos += 2U;
         }
-        if (frags_left == 0U) break;
+        if (frags_left == 0U) {
+            out.ok = true;
+            return out;
+        }
+        if (out.indices.size() == before) return out;  // no progress but more claimed
     }
+    out.ok = false;
+    out.indices.clear();
     return out;
+}
+
+SdoOdListResult MiniMaster::sdo_info_object_counts(uint16_t station_addr,
+                                                   uint16_t sm0_addr,
+                                                   uint16_t sm0_size,
+                                                   uint16_t sm1_addr,
+                                                   uint16_t sm1_size) {
+    return sdo_info_od_list(station_addr, 0U, sm0_addr, sm0_size, sm1_addr, sm1_size);
 }
 
 SdoObjectDesc MiniMaster::sdo_info_obj_desc(uint16_t station_addr,
@@ -519,7 +731,11 @@ SdoObjectDesc MiniMaster::sdo_info_obj_desc(uint16_t station_addr,
                                             uint16_t sm0_size,
                                             uint16_t sm1_addr,
                                             uint16_t sm1_size) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
     SdoObjectDesc out;
+    if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
+        return out;
+    }
     std::vector<uint8_t> req(8U, 0U);
     proto::write_u16_le(req.data(), 0x8000U);
     req[2] = 0x03U;  // Get Object Description Req
@@ -528,18 +744,55 @@ SdoObjectDesc MiniMaster::sdo_info_obj_desc(uint16_t station_addr,
     if (!send_mailbox_req(station_addr, sm0_addr, sm0_size, static_cast<uint8_t>(MailboxType::CoE), req)) {
         return out;
     }
-    auto resp = recv_mailbox_resp(station_addr, sm1_addr, sm1_size);
-    if (!resp || resp->size() < 12U) return out;
-    if (((*resp)[2] & 0x7FU) != 0x04U) return out;
 
-    out.ok = true;
-    out.index = proto::read_u16_le(resp->data() + 6);
-    out.data_type = proto::read_u16_le(resp->data() + 8);
-    out.max_sub = (*resp)[10];
-    out.object_code = (*resp)[11];
-    if (resp->size() > 12U) {
-        out.name.assign(reinterpret_cast<const char*>(resp->data() + 12), resp->size() - 12U);
+    bool first = true;
+    uint16_t expected_frags = 0U;
+    std::string name;
+    for (std::size_t fragments = 0; fragments < 4096U; ++fragments) {
+        auto resp = recv_mailbox_resp(station_addr, sm1_addr, sm1_size);
+        if (!resp || resp->size() < 6U) return out;
+        const uint8_t opbyte = (*resp)[2];
+        const uint8_t op = static_cast<uint8_t>(opbyte & 0x7FU);
+        if (op == 0x07U) {
+            if (resp->size() >= 10U) out.abort_code = proto::read_u32_le(resp->data() + 6);
+            out.ok = false;
+            out.name.clear();
+            return out;
+        }
+        if (op != 0x04U || resp->size() < 12U) return out;
+        const uint16_t frags_left = proto::read_u16_le(resp->data() + 4);
+        const bool incomplete = (opbyte & 0x80U) != 0U;
+        if (incomplete != (frags_left != 0U)) return out;
+        if (proto::read_u16_le(resp->data() + 6) != index) return out;
+
+        if (first) {
+            if (frags_left > 4095U) return out;
+            out.index = proto::read_u16_le(resp->data() + 6);
+            out.data_type = proto::read_u16_le(resp->data() + 8);
+            out.max_sub = (*resp)[10];
+            out.object_code = (*resp)[11];
+            expected_frags = frags_left;
+            first = false;
+        } else {
+            if (expected_frags == 0U || frags_left != expected_frags - 1U) return out;
+            if (proto::read_u16_le(resp->data() + 8) != out.data_type ||
+                (*resp)[10] != out.max_sub || (*resp)[11] != out.object_code) {
+                return out;
+            }
+            expected_frags = frags_left;
+        }
+
+        // Each fragment repeats the fixed 6-byte description and carries the
+        // next slice of the name.
+        name.append(reinterpret_cast<const char*>(resp->data() + 12), resp->size() - 12U);
+        if (name.size() > 65535U) return out;
+        if (frags_left == 0U) {
+            out.name = std::move(name);
+            out.ok = true;
+            return out;
+        }
     }
+    out.ok = false;
     return out;
 }
 
@@ -550,7 +803,11 @@ SdoEntryDesc MiniMaster::sdo_info_entry_desc(uint16_t station_addr,
                                              uint16_t sm0_size,
                                              uint16_t sm1_addr,
                                              uint16_t sm1_size) {
+    OperationDeadlineScope operation_scope(operation_deadline_, recv_timeout_ms_);
     SdoEntryDesc out;
+    if (!resolve_mailbox_layout(*this, station_addr, sm0_addr, sm0_size, sm1_addr, sm1_size)) {
+        return out;
+    }
     std::vector<uint8_t> req(10U, 0U);
     proto::write_u16_le(req.data(), 0x8000U);
     req[2] = 0x05U;  // Get Entry Description Req
@@ -561,19 +818,59 @@ SdoEntryDesc MiniMaster::sdo_info_entry_desc(uint16_t station_addr,
     if (!send_mailbox_req(station_addr, sm0_addr, sm0_size, static_cast<uint8_t>(MailboxType::CoE), req)) {
         return out;
     }
-    auto resp = recv_mailbox_resp(station_addr, sm1_addr, sm1_size);
-    if (!resp || resp->size() < 16U) return out;
-    if (((*resp)[2] & 0x7FU) != 0x06U) return out;
 
-    out.ok = true;
-    out.index = proto::read_u16_le(resp->data() + 6);
-    out.sub_index = (*resp)[8];
-    out.data_type = proto::read_u16_le(resp->data() + 10);
-    out.bit_length = proto::read_u16_le(resp->data() + 12);
-    out.obj_access = proto::read_u16_le(resp->data() + 14);
-    if (resp->size() > 16U) {
-        out.name.assign(reinterpret_cast<const char*>(resp->data() + 16), resp->size() - 16U);
+    bool first = true;
+    uint16_t expected_frags = 0U;
+    std::string name;
+    for (std::size_t fragments = 0; fragments < 4096U; ++fragments) {
+        auto resp = recv_mailbox_resp(station_addr, sm1_addr, sm1_size);
+        if (!resp || resp->size() < 6U) return out;
+        const uint8_t opbyte = (*resp)[2];
+        const uint8_t op = static_cast<uint8_t>(opbyte & 0x7FU);
+        if (op == 0x07U) {
+            if (resp->size() >= 10U) out.abort_code = proto::read_u32_le(resp->data() + 6);
+            out.ok = false;
+            out.name.clear();
+            return out;
+        }
+        if (op != 0x06U || resp->size() < 16U) return out;
+        if (proto::read_u16_le(resp->data() + 6) != index || (*resp)[8] != sub_index) return out;
+        const uint16_t frags_left = proto::read_u16_le(resp->data() + 4);
+        const bool incomplete = (opbyte & 0x80U) != 0U;
+        if (incomplete != (frags_left != 0U)) return out;
+
+        if (first) {
+            if (frags_left > 4095U) return out;
+            out.index = proto::read_u16_le(resp->data() + 6);
+            out.sub_index = (*resp)[8];
+            out.value_info = (*resp)[9];
+            out.data_type = proto::read_u16_le(resp->data() + 10);
+            out.bit_length = proto::read_u16_le(resp->data() + 12);
+            out.obj_access = proto::read_u16_le(resp->data() + 14);
+            expected_frags = frags_left;
+            first = false;
+        } else {
+            if (expected_frags == 0U || frags_left != expected_frags - 1U) return out;
+            if ((*resp)[9] != out.value_info ||
+                proto::read_u16_le(resp->data() + 10) != out.data_type ||
+                proto::read_u16_le(resp->data() + 12) != out.bit_length ||
+                proto::read_u16_le(resp->data() + 14) != out.obj_access) {
+                return out;
+            }
+            expected_frags = frags_left;
+        }
+
+        // Each fragment repeats the fixed 10-byte entry description and
+        // carries the next slice of the name.
+        name.append(reinterpret_cast<const char*>(resp->data() + 16), resp->size() - 16U);
+        if (name.size() > 65535U) return out;
+        if (frags_left == 0U) {
+            out.name = std::move(name);
+            out.ok = true;
+            return out;
+        }
     }
+    out.ok = false;
     return out;
 }
 

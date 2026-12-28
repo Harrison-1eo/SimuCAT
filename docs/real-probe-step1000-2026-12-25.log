@@ -1,0 +1,28 @@
+# SimuCAT RK3588 / three-axis Lexium 18ME bounded +1000-count step verification
+# Host: rk3588-4eth, 2026-12-25 (Asia/Shanghai)
+# Command: /tmp/simucat_probe eth2 --step 1000 --confirm-enable
+# Process exit status: 0
+# Post-run independent IgH readback: p0/p1/p2 C13.05=1, 1C32:1=2, 1C33:1=2; PREOP
+[probe] 3 slaves
+[probe] slave 0 vendor=0x00000BC6 product=0x00096041 rev=0x00000001 supported_modes=0x000003AD (CSP bit7=yes)
+[probe] slave 1 vendor=0x00000BC6 product=0x00096041 rev=0x00000001 supported_modes=0x000003AD (CSP bit7=yes)
+[probe] slave 2 vendor=0x00000BC6 product=0x00096041 rev=0x00000001 supported_modes=0x000003AD (CSP bit7=yes)
+[probe] slave 0 1C32:1 sync_mode=2
+[probe] slave 0 1C33:1 sync_mode=2
+[probe] slave 0 C13.05 sync_setting=1
+[probe] slave 1 1C32:1 sync_mode=2
+[probe] slave 1 1C33:1 sync_mode=2
+[probe] slave 1 C13.05 sync_setting=1
+[probe] slave 2 1C32:1 sync_mode=2
+[probe] slave 2 1C33:1 sync_mode=2
+[probe] slave 2 C13.05 sync_setting=1
+[probe] common DC start time=3348493429721000000
+[probe] after config_map: 0:0x04(c=0000) 1:0x04(c=0000) 2:0x04(c=0000)
+[probe] slave states after OP request: 0:0x08(c=0000) 1:0x08(c=0000) 2:0x08(c=0000)
+[probe] initial positions: 3304 1294 612
+[probe] after quick-stop axis0 sw=0x1650 pos=3340 err=0x0000
+[probe] after quick-stop axis1 sw=0x1650 pos=1301 err=0x0000
+[probe] after quick-stop axis2 sw=0x1650 pos=614 err=0x0000
+[probe] final: axis0[sw=0x1637 pos=3453 err=0x0000] axis1[sw=0x1637 pos=1461 err=0x0000] axis2[sw=0x1637 pos=669 err=0x0000]
+[probe] observed positions (step baseline for --step) -> min .. max -> final: axis0[3335 -> 3332 .. 3494 -> 3453] axis1[1353 -> 1352 .. 1508 -> 1461] axis2[543 -> 538 .. 701 -> 669]
+[probe] verified restored C13.05 and sync mode settings on all axes

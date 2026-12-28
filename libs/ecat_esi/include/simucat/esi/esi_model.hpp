@@ -83,19 +83,40 @@ struct EsiDcOpMode {
     std::string desc;
     uint16_t assign_activate = 0;
     uint32_t cycle_time_sync0 = 0;
+    uint32_t cycle_time_sync0_factor = 0;
     int32_t shift_time_sync0 = 0;
     uint32_t cycle_time_sync1 = 0;
+    uint32_t cycle_time_sync1_factor = 0;
     int32_t shift_time_sync1 = 0;
 };
 
 struct EsiObjectSubItem {
     uint8_t sub_idx = 0;
+    // True when SubIdx/SubIndex was explicitly present in the ESI. Object
+    // Info overrides must be merged by SubIdx, never by their position in the
+    // (possibly sparse) DataType SubItem list.
+    bool sub_idx_explicit = false;
     std::string name;
     std::string type;
     uint32_t bit_size = 0;
+    uint32_t bit_offset = 0;
     std::string default_data;
+    std::string default_string;
     std::string access;       // "ro", "rw", "wo"
+    std::string access_restriction;  // e.g. "PreOP"
     std::string pdo_mapping;  // "R", "T", "RT", ""
+};
+
+struct EsiDataType {
+    std::string name;
+    // ETG.2000 DataType derivation. BaseType without ArrayInfo is an alias;
+    // BaseType together with ArrayInfo describes a homogeneous array.
+    std::string base_type;
+    bool has_array_info = false;
+    int32_t array_lbound = 0;
+    uint32_t array_elements = 0;
+    uint32_t bit_size = 0;
+    std::vector<EsiObjectSubItem> sub_items;
 };
 
 struct EsiObject {
@@ -104,7 +125,9 @@ struct EsiObject {
     std::string type;
     uint32_t bit_size = 0;
     std::string default_data;
+    std::string default_string;
     std::string access;
+    std::string access_restriction;  // object-level e.g. "PreOP" on <Access>
     std::string pdo_mapping;
     std::vector<EsiObjectSubItem> sub_items;
 };
@@ -129,6 +152,7 @@ struct EsiDevice {
     std::vector<EsiPdo> tx_pdos;
     EsiMailbox mailbox;
     std::vector<EsiDcOpMode> dc_op_modes;
+    std::vector<EsiDataType> data_types;
     std::vector<EsiObject> objects;
 };
 
@@ -137,7 +161,14 @@ struct EsiFile {
     std::vector<EsiDevice> devices;
 
     [[nodiscard]] const EsiDevice* find_device(uint32_t product_code, uint32_t revision_no) const noexcept;
+    // Returns a unique name/type match. If more than one device matches
+    // (including a name of one device and the type of another), returns
+    // nullptr instead of silently selecting the first entry.
     [[nodiscard]] const EsiDevice* find_device_by_name(std::string_view name) const noexcept;
+    // Same lookup with a diagnostic for "not found" versus "ambiguous".
+    // Supports optional "name:" and "type:" selector prefixes.
+    [[nodiscard]] const EsiDevice* find_device_unique(std::string_view selector,
+                                                      std::string* error_out = nullptr) const;
 };
 
 struct EsiParseResult {
@@ -149,9 +180,16 @@ struct EsiParseResult {
 // ETG.2000 numeric helpers (support "#x1A00", "0x1A00", decimal)
 [[nodiscard]] std::optional<uint64_t> parse_esi_uint(std::string_view text) noexcept;
 [[nodiscard]] std::optional<int64_t> parse_esi_int(std::string_view text) noexcept;
+[[nodiscard]] std::optional<std::vector<uint8_t>> parse_hex_bytes_checked(std::string_view hex);
 [[nodiscard]] std::vector<uint8_t> parse_hex_bytes(std::string_view hex);
 
 [[nodiscard]] EsiParseResult parse_esi_string(std::string_view xml);
 [[nodiscard]] EsiParseResult parse_esi_file(const std::string& filepath);
+
+// Returns an empty string when `device` has the minimum capability set needed
+// by the Phase 1 Lexium CSP target (SM0..3, FMMUs, Rx/Tx PDOs, dictionary,
+// CoE mailbox and DC modes).  Used to fail closed in the CLI and loader rather
+// than reporting CRC-success for a structurally unusable device.
+[[nodiscard]] std::string phase1_device_error(const EsiDevice& device);
 
 }  // namespace simucat::esi

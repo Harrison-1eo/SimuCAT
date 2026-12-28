@@ -1,0 +1,31 @@
+[probe] 3 slaves
+[probe] slave 0 vendor=0x00000BC6 product=0x00096041 rev=0x00000001 supported_modes=0x000003AD (CSP bit=no (vendor data quirk; manual requires CSP))
+[probe] slave 1 vendor=0x00000BC6 product=0x00096041 rev=0x00000001 supported_modes=0x000003AD (CSP bit=no (vendor data quirk; manual requires CSP))
+[probe] slave 2 vendor=0x00000BC6 product=0x00096041 rev=0x00000001 supported_modes=0x000003AD (CSP bit=no (vendor data quirk; manual requires CSP))
+[probe] slave 0 1C32:1 sync_mode=2
+[probe] slave 0 1C33:1 sync_mode=2
+[probe] slave 0 1C32:4 supported=0x4
+[probe] slave 0 1C33:4 supported=0x4
+[probe] slave 0 C13.05 sync_setting=2
+[probe] slave 1 1C32:1 sync_mode=2
+[probe] slave 1 1C33:1 sync_mode=2
+[probe] slave 1 1C32:4 supported=0x4
+[probe] slave 1 1C33:4 supported=0x4
+[probe] slave 1 C13.05 sync_setting=2
+[probe] slave 2 1C32:1 sync_mode=2
+[probe] slave 2 1C33:1 sync_mode=2
+[probe] slave 2 1C32:4 supported=0x4
+[probe] slave 2 1C33:4 supported=0x4
+[probe] slave 2 C13.05 sync_setting=2
+[probe] slave 0 DC after dcsync: act=0x03 cycle=1000000
+[probe] slave 1 DC after dcsync: act=0x03 cycle=1000000
+[probe] slave 2 DC after dcsync: act=0x03 cycle=1000000
+[probe] common DC start time=3348366620570000000
+[probe] after config_map: 0:0x04(c=0000) 1:0x04(c=0000) 2:0x04(c=0000)
+[probe] after map slave 0 act=0x03 sync=2 now=3348366620562041920 start=3348366620570000000 delta=-7958080
+[probe] after map slave 1 act=0x03 sync=2 now=3348366620562282341 start=3348366620570000000 delta=-7717659
+[probe] after map slave 2 act=0x03 sync=2 now=3348366620562525820 start=3348366620570000000 delta=-7474180
+[probe] slave states after OP request: 0:0x08(c=0000) 1:0x08(c=0000) 2:0x08(c=0000)
+[probe] initial positions: 827 831 485
+[probe] final: axis0[sw=0x1637 pos=1023 err=0x0000] axis1[sw=0x1637 pos=957 err=0x0000] axis2[sw=0x1637 pos=444 err=0x0000]
+[probe] quick-stop requested; leaving reads recorded above

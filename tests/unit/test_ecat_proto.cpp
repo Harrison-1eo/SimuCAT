@@ -2,7 +2,10 @@
 
 #include <array>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "simucat/proto/ecat_frame.hpp"
@@ -127,8 +130,7 @@ TEST_CASE("Exact WKC rules across 3-slave chain for all 15 commands") {
     // NOP: WKC == 0
     {
         proto::FrameBuilder fb;
-        std::array<uint8_t, 2> d{};
-        fb.add_datagram(proto::Command::NOP, 1, 0, 0, d);
+        fb.add_datagram(proto::Command::NOP, 1, 0, 0, {});
         auto frame = fb.build();
         bus.process_frame(frame);
         auto v = proto::FrameView::parse(frame);
@@ -224,7 +226,9 @@ TEST_CASE("Exact WKC rules across 3-slave chain for all 15 commands") {
 }
 
 TEST_CASE("PcapRecorder writes valid standard libpcap v2.4 binary file") {
-    const std::string path = "/tmp/simucat_test_proto.pcap";
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("simucat_test_proto_" + std::to_string(::getpid()) + ".pcap"))
+                                 .string();
     {
         proto::PcapRecorder rec;
         REQUIRE(rec.open(path, true));
