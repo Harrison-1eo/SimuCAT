@@ -33,11 +33,10 @@ From an ESI file to a passing 3-axis run.  Commands run from the repository
 root; the binary is `build/linux-release/apps/simucat_cli/simucat` after a CMake
 build.
 
-**Toolchain constraint.**  The CMake presets need C++20 `<span>` and
-floating-point `std::from_chars`.  A stock Ubuntu 20.04 host ships GCC 9.4 with
-libstdc++ 9 and **fails at configure time** - a toolchain limit, not a preset
-defect.  Install GCC 11+/Clang 14+, or use the supported container (Ubuntu
-24.04, GCC 13, SOEM and tshark preinstalled):
+**Toolchain constraint.**  The CMake presets need C++20 `<span>`.  A stock
+Ubuntu 20.04 host ships GCC 9.4 with libstdc++ 9 and **fails at configure time**
+- a toolchain limit, not a preset defect.  Install GCC 11+/Clang 14+, or use
+the supported container (Ubuntu 24.04, GCC 13, SOEM and tshark preinstalled):
 
 ```bash
 docker build -f docker/Dockerfile.dev -t simucat-dev .
@@ -260,9 +259,9 @@ return 128+signal when interrupted.
 ## Prerequisites
 
 - CMake **≥ 3.25** (the presets use CMakePresets schema version 6), or GNU Make.
-- A C++20 compiler with `<span>` and floating-point `std::from_chars`
-  (GCC 11+/Clang 14+); tested with Ubuntu 24.04 GCC 13.3 and macOS Apple Clang.
-  GCC 10 is rejected at configure time.
+- A C++20 compiler with `<span>` (GCC 11+/Clang 14+); tested with Ubuntu 24.04
+  GCC 13.3 and macOS Apple Clang.
+  GCC 10 is outside the documented toolchain baseline.
 - Python 3 and tshark for the full L2 capture audit (`make check`); use
   `make check-local` on macOS/offline hosts without `tshark`.
 - Optional for L3: Docker with `NET_ADMIN`/`NET_RAW`, or WSL2 with SOEM v1.4.0

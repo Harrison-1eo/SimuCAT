@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <locale>
 #include <map>
 #include <set>
 #include <sstream>
@@ -263,9 +264,10 @@ double parse_finite_double(std::string_view raw, double min_value, double max_va
     std::string_view view = s;
     if (view.front() == '+') view.remove_prefix(1U);
     double value = 0.0;
-    const auto [ptr, ec] = std::from_chars(view.data(), view.data() + view.size(), value,
-                                           std::chars_format::general);
-    if (view.empty() || ec != std::errc{} || ptr != view.data() + view.size() ||
+    std::istringstream input{std::string(view)};
+    input.imbue(std::locale::classic());
+    input >> value;
+    if (view.empty() || input.fail() || !input.eof() ||
         !std::isfinite(value) || value < min_value || value > max_value) {
         throw std::invalid_argument(std::string(key) + " is not a finite in-range number");
     }

@@ -168,6 +168,12 @@ TEST_CASE("Topology YAML rejects ambiguous scalar syntax and decodes explicit es
                                "    clock_drift_ppm: 1.5e3\n");
     REQUIRE(decimal_float.ok);
     CHECK_NEAR(decimal_float.config.slaves[0].clock_drift_ppm, 1500.0, 1e-9);
+    CHECK(!parse("slaves:\n  - name: a\n    type: cia402_servo\n"
+                 "    clock_drift_ppm: 1.5ppm\n")
+               .ok);
+    CHECK(!parse("slaves:\n  - name: a\n    type: cia402_servo\n"
+                 "    clock_drift_ppm: 1e9999\n")
+               .ok);
 
     auto double_quoted = parse(
         "slaves:\n  - name: \"a\\\"b\"\n    type: cia402_servo\n");
