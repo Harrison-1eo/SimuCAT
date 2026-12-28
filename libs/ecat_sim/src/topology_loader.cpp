@@ -263,6 +263,38 @@ double parse_finite_double(std::string_view raw, double min_value, double max_va
     if (s.empty()) throw std::invalid_argument(std::string(key) + " is empty");
     std::string_view view = s;
     if (view.front() == '+') view.remove_prefix(1U);
+
+    // Keep the accepted syntax consistent across standard libraries: stream
+    // extraction also accepts hexadecimal floating-point values on libc++.
+    std::size_t pos = view.starts_with('-') ? 1U : 0U;
+    bool has_digits = false;
+    while (pos < view.size() && view[pos] >= '0' && view[pos] <= '9') {
+        has_digits = true;
+        ++pos;
+    }
+    if (pos < view.size() && view[pos] == '.') {
+        ++pos;
+        while (pos < view.size() && view[pos] >= '0' && view[pos] <= '9') {
+            has_digits = true;
+            ++pos;
+        }
+    }
+    if (!has_digits) {
+        throw std::invalid_argument(std::string(key) + " is not a finite in-range number");
+    }
+    if (pos < view.size() && (view[pos] == 'e' || view[pos] == 'E')) {
+        ++pos;
+        if (pos < view.size() && (view[pos] == '+' || view[pos] == '-')) ++pos;
+        const std::size_t exponent_start = pos;
+        while (pos < view.size() && view[pos] >= '0' && view[pos] <= '9') ++pos;
+        if (pos == exponent_start) {
+            throw std::invalid_argument(std::string(key) + " is not a finite in-range number");
+        }
+    }
+    if (pos != view.size()) {
+        throw std::invalid_argument(std::string(key) + " is not a finite in-range number");
+    }
+
     double value = 0.0;
     std::istringstream input{std::string(view)};
     input.imbue(std::locale::classic());

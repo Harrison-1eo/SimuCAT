@@ -733,6 +733,13 @@ std::optional<std::size_t> UnixSocketTransport::recv_frame(std::span<uint8_t> bu
     } while (n < 0 && errno == EINTR);
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         const int e = errno;
+        if (e == ECONNRESET) {
+            // macOS may report a reset after a datagram peer exits immediately
+            // after receiving its reply.  This affects only that peer; the
+            // bound service socket remains usable for subsequent clients.
+            clear_last_error();
+            return std::nullopt;
+        }
         set_last_error("Unix recvmsg failed: " + std::string(std::strerror(e)), e);
         close();
         return std::nullopt;
@@ -760,6 +767,10 @@ std::optional<std::size_t> UnixSocketTransport::recv_frame(std::span<uint8_t> bu
     } while (n < 0 && errno == EINTR);
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         const int e = errno;
+        if (e == ECONNRESET) {
+            clear_last_error();
+            return std::nullopt;
+        }
         set_last_error("Unix recvmsg failed: " + std::string(std::strerror(e)), e);
         close();
         return std::nullopt;
